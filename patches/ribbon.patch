@@ -1,0 +1,476 @@
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index aae10bc91..7f9532067 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -132,11 +132,13 @@ impl WordApp {
+                 if stale(app) {
+                     return;
+                 }
++                let room = ui.max_rect();
+                 if !app.has_document() {
+                     // The page area offers Blank document, Browse… and Home, so the empty window
+                     // is not a dead end (#3126). The page itself stays empty until one is made or
+                     // opened, as #1129 has it.
+                     crate::canvas::empty_state(app, ui);
++                    ribbon::peek::show_over(app, ui, room);
+                     return;
+                 }
+                 panes::show(app, ui, |ui, _cx, app| {
+@@ -149,6 +151,9 @@ impl WordApp {
+                 if app.session.read_aloud.open && !stale(app) {
+                     read_aloud::show(app, ui);
+                 }
++                if !stale(app) {
++                    ribbon::peek::show_over(app, ui, room);
++                }
+             });
+         let out = shell.show(ui, self);
+         // The output belongs to the window that drew it: another window swapped in mid-draw
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index a02e05a87..70e5c378d 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -16,7 +16,7 @@ impl WordApp {
+         }
+         let Some(pos) = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None }) else { return };
+         // The page handles its own clicks (comment balloons there take the keyboard themselves).
+-        let on_slot = regions.slots.iter().any(|(_, rect)| rect.contains(pos));
++        let on_slot = regions.slots.iter().any(|(_, rect)| rect.contains(pos)) || self.chrome.peek.covers(pos);
+         if self.canvas.selected_balloon().is_some() || (!on_slot && self.canvas.contains(pos)) {
+             return;
+         }
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index b1d1eb5c4..0fb46b710 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -30,6 +30,8 @@ pub(crate) struct ChromeOpen {
+     /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
+     /// avoids full-document text extraction and character scans.
+     pub(crate) status_words: Option<(u64, u64, usize)>,
++    /// The collapsed ribbon's drop-down.
++    pub(crate) peek: crate::ribbon::peek::Peek,
+     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+@@ -511,7 +513,7 @@ impl WordApp {
+         self.ui.tab.hash(&mut h);
+         self.ui.nav_tab.hash(&mut h);
+         std::mem::discriminant(&self.ui.theme).hash(&mut h);
+-        self.ui.ribbon_collapsed.hash(&mut h);
++        (self.ui.ribbon_collapsed, self.chrome.peek.is_open()).hash(&mut h);
+         self.ui.quick_access_toolbar.hash(&mut h);
+         self.ui.language.hash(&mut h);
+         self.ui.recent_colors.hash(&mut h);
+diff --git a/crates/ui-egui/src/keys/canvas.rs b/crates/ui-egui/src/keys/canvas.rs
+index 76d4fa3bd..484a9f08d 100644
+--- a/crates/ui-egui/src/keys/canvas.rs
++++ b/crates/ui-egui/src/keys/canvas.rs
+@@ -88,7 +88,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
+             app.session.clear_ime_text_join();
+         }
+         // Escape stops a running Ink Replay before anything else takes it.
+-        if matches!(e, EditorInput::Cancel) && crate::ink::stop_replay(app) {
++        if matches!(e, EditorInput::Cancel) && (crate::ribbon::peek::take_escape(app) || crate::ink::stop_replay(app)) {
+             continue;
+         }
+         // Enter and Escape leave crop mode keeping the crop (`crop` docs). The canvas takes the page's
+@@ -735,6 +735,9 @@ pub(crate) fn window_cancel(app: &mut WordApp, ctx: &egui::Context) {
+     if !with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
+         return;
+     }
++    if crate::ribbon::peek::take_escape(app) {
++        return;
++    }
+     if app.ui.backstage {
+         // A dialog, menu or popup over the page took its own Escape before this read.
+         if app.dialog_host.is_empty() {
+diff --git a/crates/ui-egui/src/keytips.rs b/crates/ui-egui/src/keytips.rs
+index fcffeaa71..d4778a355 100644
+--- a/crates/ui-egui/src/keytips.rs
++++ b/crates/ui-egui/src/keytips.rs
+@@ -574,6 +574,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
+     let mut places: Vec<Arc<Recorded>> = Vec::new();
+     let patch_menu_places = enabled && (app.keytips_active || !ctx.input(|i| i.events.is_empty()));
+     places.extend(ribbon.controls.clone().map(|recorded| if patch_menu_places { with_menu_commands(&ctx, recorded) } else { recorded }));
++    places.extend(app.chrome.peek.controls().map(|recorded| if patch_menu_places { with_menu_commands(&ctx, recorded) } else { recorded }));
+     places.extend(inspect::recorded(&ctx, qat_region()));
+     places.extend(inspect::recorded(&ctx, search_region()));
+     if app.ui.backstage {
+@@ -594,6 +595,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
+     ctx.data_mut(|d| d.insert_temp(backstage_key, app.ui.backstage && out.active));
+     if let Some(tab) = out.tab.as_deref().and_then(tab_of_badge) {
+         let _ = app.run("ui.tab", serde_json::json!({ "tab": tab }));
++        crate::ribbon::peek::open(app);
+     }
+     if let Some(pending) = &out.pending
+         && should_show_legacy_hint(pending, sequences)
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index dc4c27731..78c1213da 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -26,6 +26,7 @@ pub(crate) mod insert;
+ mod language;
+ mod layout;
+ mod mailings;
++pub(crate) mod peek;
+ mod picture;
+ mod references;
+ mod review;
+@@ -175,7 +176,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
+     let mut collapsed = app.ui.ribbon_collapsed;
+     let context_open = std::cell::Cell::new(false);
+-    let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(app.ui.tab.clone()))
++    let marked = peek::marked_tab(app);
++    let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(marked.clone()))
+         .trailing(&ends)
+         .minimised(Bind::bound(&mut collapsed))
+         .context_menu(&mut |ui, request, _| {
+@@ -211,6 +213,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     // A click on a tab is reported as `shown`, a pick from the overflow menu as `picked`.
+     if let Some(tab) = out.picked.clone().or_else(|| out.shown.clone())
+         && tab != app.ui.tab
++        && !tab.is_empty()
+     {
+         let _ = app.run("ui.tab", json!({"tab": tab}));
+         // A click on a tab name keeps typing in the document (#1093): the press moves focus off the page when the pass
+@@ -220,6 +223,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+             app.canvas.focus_page_after_pass();
+         }
+     }
++    peek::after_strip(app, ui, &marked, &out);
+     // The overflow menu gives the focus back to what had it before the menu opened: the page, when a screen reader opened
+     // the menu from there. After a pick that was no click the tab has it: the strip takes the focus, and its lead goes to
+     // the tab shown.
+diff --git a/crates/ui-egui/src/ribbon/peek.rs b/crates/ui-egui/src/ribbon/peek.rs
+new file mode 100644
+index 000000000..f87c2646d
+--- /dev/null
++++ b/crates/ui-egui/src/ribbon/peek.rs
+@@ -0,0 +1,326 @@
++//! The collapsed ribbon's drop-down: while the ribbon is collapsed (Ctrl+F1), a click on a tab lays that tab's
++//! groups over the top of the page, and a press anywhere else puts them away. The page keeps its place under them.
++
++use craft::behavior::IconId;
++use craft::menu::{Ribbon, RibbonOutput, RibbonTab};
++use craft::ui::contract::{Bind, Pad, ShowContainer as _};
++use craft::ui::layout_components::Stack;
++use craft::ui::runtime::inspect::Recorded;
++use craft::ui::style::SurfaceKind;
++use egui::{Rect, Sense, Ui, UiBuilder};
++use std::sync::Arc;
++
++use super::{RIBBON_LOOK, context_menu, custom_groups, tab_body};
++use crate::WordApp;
++use crate::chrome::Screen;
++
++/// The drop-down's state, kept with the window's other popups.
++#[derive(Default)]
++pub(crate) struct Peek {
++    /// Whether the groups show over the page.
++    open: bool,
++    /// Where they were drawn last.
++    rect: Option<Rect>,
++    /// Where the tab strip was drawn last: a press there is the strip's own.
++    strip: Option<Rect>,
++    /// Their controls, for the keytips.
++    controls: Option<Arc<Recorded>>,
++}
++
++impl Peek {
++    pub(crate) fn is_open(&self) -> bool {
++        self.open
++    }
++
++    /// Whether `pos` lies on the groups shown.
++    pub(crate) fn covers(&self, pos: egui::Pos2) -> bool {
++        self.open && self.rect.is_some_and(|r| r.contains(pos))
++    }
++
++    pub(crate) fn controls(&self) -> Option<Arc<Recorded>> {
++        self.controls.clone().filter(|_| self.open)
++    }
++
++    fn close(&mut self) {
++        *self = Self { strip: self.strip, ..Self::default() };
++    }
++}
++
++/// Whether the window is one where a collapsed ribbon can drop down.
++fn possible(app: &WordApp) -> bool {
++    app.ui.ribbon_collapsed && !app.session.view.read_mode && !app.ui.backstage && Screen::of(&app.session.view) == Screen::Normal
++}
++
++/// Drops the groups of the current tab down, when the ribbon is collapsed.
++pub(crate) fn open(app: &mut WordApp) {
++    app.chrome.peek.open = possible(app);
++}
++
++/// The tab the strip marks as shown: none while the ribbon is collapsed and nothing is dropped down, so that a click
++/// on any tab, the last one used included, is a choice.
++pub(super) fn marked_tab(app: &WordApp) -> String {
++    if app.ui.ribbon_collapsed && !app.chrome.peek.open { String::new() } else { app.ui.tab.clone() }
++}
++
++/// Takes what the strip reported: a tab chosen while collapsed drops its groups down, and a click on the tab whose
++/// groups are down puts them away.
++pub(super) fn after_strip(app: &mut WordApp, ui: &Ui, marked: &str, out: &RibbonOutput<String>) {
++    if ui.is_sizing_pass() {
++        return;
++    }
++    app.chrome.peek.strip = out.tabs;
++    if !possible(app) {
++        app.chrome.peek.close();
++        return;
++    }
++    let chosen = out.picked.as_ref().or_else(|| out.shown.as_ref().filter(|t| *t != marked)).filter(|t| !t.is_empty());
++    let by_pointer = ui.ctx().input(|i| i.pointer.any_pressed() || i.pointer.any_released());
++    if chosen.is_some() {
++        open(app);
++        // As for a change of tab (#1093): a click leaves the keyboard with the page, the last tab used included.
++        if by_pointer && app.chrome.peek.open {
++            app.canvas.focus_page_after_pass();
++        }
++        ui.ctx().request_repaint();
++    } else if app.chrome.peek.open {
++        // The strip reports only a change of tab, so a click on the tab already shown is read from its place.
++        let node = out.tab_ids.iter().find(|(t, _)| t == marked).map(|(_, id)| *id);
++        let place = out.controls.iter().flat_map(|c| &c.elements).find(|e| Some(e.node()) == node).map(|e| e.rect);
++        let click = ui.ctx().input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
++        if place.zip(click).is_some_and(|(place, at)| place.contains(at)) {
++            app.chrome.peek.close();
++            app.canvas.focus_page_after_pass();
++            ui.ctx().request_repaint();
++        }
++    }
++}
++
++/// Whether this pass's input is meant for something other than the groups: a press off them (their own menus lie on
++/// layers above the window's), or typing on the page.
++fn dismissed(app: &WordApp, ui: &Ui) -> bool {
++    let ctx = ui.ctx();
++    let on_page = app.canvas.focused(ctx);
++    let (press, typed) = ctx.input(|i| {
++        (
++            i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten(),
++            i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.is_empty())),
++        )
++    });
++    let peek = &app.chrome.peek;
++    let off = press.is_some_and(|at| {
++        !peek.covers(at) && !peek.strip.is_some_and(|r| r.contains(at)) && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
++    });
++    off || (typed && on_page && !app.keytips_active)
++}
++
++/// Takes Escape while the groups are down and nothing over the window wants it; true when it did.
++pub(crate) fn take_escape(app: &mut WordApp) -> bool {
++    let takes = app.chrome.peek.open && app.escape_free;
++    if takes {
++        app.chrome.peek.close();
++    }
++    takes
++}
++
++/// Draws the groups over the top of `room`, the page area, after the page itself.
++pub(crate) fn show_over(app: &mut WordApp, ui: &mut Ui, room: Rect) {
++    if !app.chrome.peek.open {
++        return;
++    }
++    if !possible(app) || (app.chrome.peek.rect.is_some() && dismissed(app, ui)) {
++        app.chrome.peek.close();
++        ui.ctx().request_repaint();
++        return;
++    }
++    let tab = app.ui.tab.clone();
++    let entry = app.session.ribbon.tabs().iter().find(|e| e.name == tab).cloned();
++    if entry.as_ref().is_some_and(|e| e.hidden) {
++        return;
++    }
++    let label = if entry.as_ref().is_some_and(|e| e.custom) { tab.clone() } else { tl!(tab.as_str()).to_string() };
++    let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
++    let qat_shown = app.ui.quick_access_toolbar;
++    // The groups take the pointer from the page under them, in the gaps between the buttons too.
++    if let Some(rect) = app.chrome.peek.rect {
++        ui.interact(rect, ui.scope_id().with("ribbon-peek"), Sense::click_and_drag());
++    }
++    let out = ui
++        .scope_builder(UiBuilder::new().id_salt("ribbon-peek").max_rect(room), |ui| {
++            // No tabs: the strip above has them, and this draws the row alone.
++            let none: [RibbonTab<String>; 0] = [];
++            // The row's own band is translucent, so the page would show through it: an opaque bar goes under it.
++            Stack::new()
++                .surface(SurfaceKind::Chrome)
++                .pad(Pad::None)
++                .fill_width()
++                .show(ui, |ui, _| {
++                    Ribbon::new(label.clone(), &none, Bind::given(tab.clone()))
++                        .context_menu(&mut |ui, request, _| context_menu::rows(ui, request, &qat, qat_shown))
++                        .look(RIBBON_LOOK)
++                        .launcher_icon(IconId::new("launcher"))
++                        .show(ui, |row, key| match &entry {
++                            Some(e) if e.custom => custom_groups(row, app, &e.groups),
++                            _ => {
++                                tab_body(row, app, key.as_str());
++                                if let Some(e) = &entry {
++                                    custom_groups(row, app, &e.groups);
++                                }
++                            }
++                        })
++                })
++                .inner
++        })
++        .inner;
++    let Some(out) = out else { return };
++    if !ui.is_sizing_pass() {
++        let peek = &mut app.chrome.peek;
++        if peek.rect != out.row {
++            ui.ctx().request_repaint();
++        }
++        peek.rect = out.row;
++        peek.controls = out.controls;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::{Event, Key, PointerButton, Pos2, pos2, vec2};
++    use egui_kittest::kittest::{NodeT as _, Queryable as _};
++    use serde_json::json;
++
++    use crate::WordApp;
++
++    type Rig = egui_kittest::Harness<'static, WordApp>;
++
++    fn rig() -> Rig {
++        let doc = wordcraft_engine::sample::sample_document();
++        let mut a = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
++        a.run("ui.collapseRibbon", json!({})).unwrap();
++        let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            a,
++        );
++        crate::test_harness::frames(&mut h, 40);
++        h
++    }
++
++    fn click(h: &mut Rig, at: Pos2) {
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(h, 2);
++        for pressed in [true, false] {
++            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(h, 1);
++        }
++        // Longer than a double click, so that the next click is its own.
++        crate::test_harness::frames(h, 40);
++    }
++
++    /// The middle of the strip's tab.
++    fn tab(h: &Rig, name: &str) -> Pos2 {
++        h.query_all_by_label(name).map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap().center()
++    }
++
++    fn open(h: &Rig) -> bool {
++        h.state().chrome.peek.is_open()
++    }
++
++    fn page_top(h: &mut Rig) -> Pos2 {
++        crate::canvas::page_to_screen(h.state_mut(), 0, 0.0, 0.0).unwrap()
++    }
++
++    #[test]
++    fn a_tab_drops_the_collapsed_ribbon_over_the_page_and_a_click_off_it_puts_it_away() {
++        let mut h = rig();
++        let page = page_top(&mut h);
++        assert!(!open(&h) && h.query_by_label("Bold").is_none(), "collapsed: the tabs alone");
++
++        // The tab that was shown last opens as any other does.
++        let home = tab(&h, "Home");
++        click(&mut h, home);
++        assert!(open(&h), "a click on Home drops it down");
++        let row = h.state().chrome.peek.rect.unwrap();
++        assert!(row.height() > 60.0 && row.width() > 1300.0, "the whole row shows: {row:?}");
++        assert!(h.state().ui.ribbon_collapsed, "it is still a collapsed ribbon");
++        assert_eq!(page_top(&mut h), page, "the page does not move");
++
++        // A button on it works and leaves it down; the page under it is not clicked.
++        h.state_mut().run("select.all", json!({})).unwrap();
++        crate::test_harness::frames(&mut h, 3);
++        let bold = h.query_all_by_label("Bold").map(|n| n.rect()).find(|r| row.contains_rect(*r)).unwrap().center();
++        let rev = h.state().session.rev();
++        click(&mut h, bold);
++        assert!(h.state().session.rev() != rev, "Bold ran");
++        assert!(!h.state().session.sel.is_collapsed(), "and the page kept its selection");
++        assert!(open(&h), "the ribbon stays down");
++        let gap = pos2(row.right() - 4.0, row.center().y);
++        click(&mut h, gap);
++        assert!(open(&h) && !h.state().session.sel.is_collapsed(), "a click between the buttons does nothing");
++
++        let insert = tab(&h, "Insert");
++        click(&mut h, insert);
++        assert!(open(&h) && h.state().ui.tab == "Insert", "another tab changes the groups");
++
++        click(&mut h, pos2(700.0, 700.0));
++        assert!(!open(&h), "a click on the page puts it away");
++        assert!(h.state().session.sel.is_collapsed(), "and places the caret, as any click there does");
++        assert_eq!(page_top(&mut h), page);
++        assert!(h.state().ui.ribbon_collapsed);
++    }
++
++    #[test]
++    fn the_same_tab_escape_and_typing_put_it_away() {
++        let mut h = rig();
++        let view = tab(&h, "View");
++        click(&mut h, view);
++        assert!(open(&h));
++        click(&mut h, view);
++        assert!(!open(&h), "a second click on the tab");
++        click(&mut h, view);
++        assert!(open(&h));
++        h.key_press(Key::Escape);
++        crate::test_harness::frames(&mut h, 4);
++        assert!(!open(&h), "Escape");
++        click(&mut h, view);
++        assert!(open(&h) && h.state().canvas.focused(&h.ctx), "the page keeps the keyboard");
++        h.event(Event::Text("x".into()));
++        crate::test_harness::frames(&mut h, 4);
++        assert!(!open(&h), "typing");
++    }
++
++    #[test]
++    fn a_menu_opened_from_it_leaves_it_down() {
++        let mut h = rig();
++        let layout = tab(&h, "Layout");
++        click(&mut h, layout);
++        let row = h.state().chrome.peek.rect.unwrap();
++        let margins = h.query_all_by_label("Margins").map(|n| n.rect()).find(|r| row.contains_rect(*r)).unwrap().center();
++        click(&mut h, margins);
++        let item = h
++            .root()
++            .children_recursive()
++            .filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Narrow")) && n.rect().top() > row.bottom() - 40.0)
++            .map(|n| n.rect().center())
++            .next()
++            .expect("the Margins menu lists Narrow");
++        click(&mut h, item);
++        assert!(open(&h), "a pick from its menu is not a click off it");
++    }
++
++    #[test]
++    fn a_double_click_pins_the_ribbon_open() {
++        let mut h = rig();
++        let at = tab(&h, "Review");
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(&mut h, 2);
++        for pressed in [true, false, true, false] {
++            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(&mut h, 1);
++        }
++        crate::test_harness::frames(&mut h, 40);
++        assert!(!h.state().ui.ribbon_collapsed && !open(&h), "the ribbon is back in its place");
++    }
++}

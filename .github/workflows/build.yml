@@ -1,0 +1,214 @@
+# Builds WordCraft for Windows on ARM with the changes in patches/ whenever WordCraft has a new release.
+name: Build patched WordCraft
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "WordCraft version, e.g. 0.22.0 (empty: the newest)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SOURCE: storytold/wordcraft
+
+jobs:
+  check:
+    name: Look for a new version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      actions: write
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASKED: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version=${ASKED#v}
+          if [ -z "$version" ]; then
+            version=$(git ls-remote --tags "https://github.com/$SOURCE" | sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: '$version'"; exit 1; }
+          build=true
+          if [ "$EVENT" = schedule ]; then
+            if gh release view "v$version" >/dev/null 2>&1; then build=false; fi
+            # One failed try per version, so that a change that no longer fits is reported once.
+            if [ -n "$(gh issue list --state all --limit 200 --json title --jq ".[] | select(.title == \"WordCraft $version could not be patched\") | .title")" ]; then build=false; fi
+          fi
+          echo "WordCraft $version, build: $build"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+      # GitHub switches a schedule off after 60 days without activity; this keeps it on.
+      - if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+  test:
+    name: Apply and test the changes
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mods
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/wordcraft
+          ref: refs/tags/v${{ needs.check.outputs.version }}
+          path: wordcraft
+          persist-credentials: false
+      - run: bash mods/apply.sh wordcraft
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libasound2-dev libdbus-1-dev pkg-config
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: stable
+      - name: Test the ribbon and the title bar
+        working-directory: wordcraft
+        run: |
+          set -o pipefail
+          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: 2>&1 | tee /tmp/test.log
+          grep -q 'ribbon::peek::tests::.* ok' /tmp/test.log
+
+  build:
+    name: Build the ARM64 installer
+    needs: [check, test]
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/wordcraft
+          ref: refs/tags/v${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mods
+          persist-credentials: false
+      - shell: bash
+        run: bash mods/apply.sh .
+      # The fonts and the language data the official build of this version uses.
+      - id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          fonts=$(sed -nE 's/^ *craft-fonts-ref: *([0-9a-f]{40}).*/\1/p' .github/workflows/release.yml | head -1)
+          i18n=$(tr -d '[:space:]' < craft-i18n.rev)
+          [[ "$fonts" =~ ^[0-9a-f]{40}$ && "$i18n" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::font or language version not found"; exit 1; }
+          echo "fonts=$fonts" >>"$GITHUB_OUTPUT"
+          echo "i18n=$i18n" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ steps.pins.outputs.fonts }}
+          path: craft-fonts
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: ${{ steps.pins.outputs.i18n }}
+          path: craft-i18n
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: stable
+          targets: aarch64-pc-windows-msvc
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+      - name: Build and package
+        shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+          CRAFT_I18N_REQUIRED: "1"
+        run: ./packaging/windows/package.ps1 -Arch arm64
+      - name: Describe the build for the patcher
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          $msi = "wordcraft-$env:VERSION-windows-arm64.msi"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "dist/release/$msi" out
+          [ordered]@{
+            version   = $env:VERSION
+            msi       = $msi
+            msiSha256 = (Get-FileHash "out/$msi" -Algorithm SHA256).Hash.ToLowerInvariant()
+            exeSha256 = (Get-FileHash "target/windows-package/arm64/wordcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM out/latest.json
+          Get-Content out/latest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish it for the patcher
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" out/* --clobber
+          else
+            gh release create "v$VERSION" out/* --latest --title "WordCraft $VERSION, patched" \
+              --notes "Unofficial build of WordCraft $VERSION (https://github.com/storytold/wordcraft) for Windows on ARM, with a single title bar and a ribbon that opens from its tabs. Not made or supported by the ArtCraft team. Unsigned."
+          fi
+
+  report:
+    name: Say that it did not work
+    needs: [check, test, build, publish]
+    if: failure() && needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: WordCraft ${{ needs.check.outputs.version }} could not be patched
+        run: |
+          set -euo pipefail
+          if [ -z "$(gh issue list --state all --limit 200 --json title --jq ".[] | select(.title == \"$TITLE\") | .title")" ]; then
+            gh issue create --title "$TITLE" --body "The build stopped: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"$'\n\n'"The last patched version still works. This version is not tried again by itself; run the workflow by hand after fixing it."
+          fi
