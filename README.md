@@ -1,9 +1,13 @@
 # WordCraft, patched
 
-An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM, with two changes:
+An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM, with these changes:
 
 - **One title bar.** WordCraft's own bar is the title bar, with the window buttons at its right, in place of a second bar under the Windows one.
 - **A ribbon that opens from its tabs.** While the ribbon is collapsed (Ctrl+F1), a click on a tab opens it over the page. A click anywhere else, Escape, typing, or the same tab again closes it. A double click on a tab keeps it open.
+- **The ruler stays off.** Turned off in Options or on the View tab, it is still off the next time WordCraft opens.
+- **Headings move in the Navigation pane.** Drag a heading to a new place and its text and sub-headings go with it.
+- **Toolbar buttons have icons.** Commands that were blank on the Quick Access Toolbar show an icon.
+- **Search options.** An arrow beside the Navigation pane's search box opens Search Options, Advanced Search, Replace and Go To.
 
 WordCraft is made by the ArtCraft team, who neither make nor support this build. It is not signed.
 
@@ -16,8 +20,12 @@ If the changes no longer fit a new version, nothing is published, an issue here 
 ## Files
 
 - `patches/title-bar.patch`: the title bar change, by awillfox ([WordCraft pull request 8199](https://github.com/storytold/wordcraft/pull/8199))
-- `patches/ribbon.patch`: the ribbon change, with its tests
-- `apply.sh`: adds both to the WordCraft source
+- `patches/ribbon.patch`: the ribbon change
+- `patches/ruler.patch`: the ruler change
+- `patches/toolbar-icons.patch`: the toolbar icons, starting from batistalucasv's [pull request 11949](https://github.com/storytold/wordcraft/pull/11949)
+- `patches/move-headings.patch`: moving headings, by Thân Minh Nghĩa ([pull request 6404](https://github.com/storytold/wordcraft/pull/6404))
+- `patches/search-options.patch`: the search arrow
+- `apply.sh`: adds them to the WordCraft source
 - `.github/workflows/build.yml`: the automatic build
 - `patcher/`: the source of WordCraft Patcher
 

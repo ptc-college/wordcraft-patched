@@ -87,12 +87,15 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: stable
-      - name: Test the ribbon and the title bar
+      - name: Test the changes
         working-directory: wordcraft
         run: |
           set -o pipefail
-          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: 2>&1 | tee /tmp/test.log
+          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: ruler_visibility 2>&1 | tee /tmp/test.log
           grep -q 'ribbon::peek::tests::.* ok' /tmp/test.log
+          grep -q 'dragging_a_heading_with_the_pointer.* ok' /tmp/test.log
+          grep -q 'navigation_search_arrow.* ok' /tmp/test.log
+          cargo test --locked -p wordcraft-engine --lib -- outline_move
 
   build:
     name: Build the ARM64 installer
@@ -186,13 +189,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.version }}
+          NOTES: Unofficial build of WordCraft (https://github.com/storytold/wordcraft) for Windows on ARM, with the changes listed in the README. Not made or supported by the ArtCraft team. Unsigned.
         run: |
           set -euo pipefail
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" out/* --clobber
+            gh release edit "v$VERSION" --notes "$NOTES"
           else
             gh release create "v$VERSION" out/* --latest --title "WordCraft $VERSION, patched" \
-              --notes "Unofficial build of WordCraft $VERSION (https://github.com/storytold/wordcraft) for Windows on ARM, with a single title bar and a ribbon that opens from its tabs. Not made or supported by the ArtCraft team. Unsigned."
+              --notes "$NOTES"
           fi
 
   report:

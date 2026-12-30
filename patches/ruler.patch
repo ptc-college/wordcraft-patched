@@ -1,0 +1,88 @@
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index dd80d5e87..b592324b3 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -19,6 +19,7 @@ impl WordApp {
+         ui.dark_page = self.session.view.dark_mode;
+         ui.numerals = self.session.view.numeral;
+         ui.nav_pane = self.session.view.nav_pane;
++        ui.ruler = self.session.view.ruler;
+         ui.styles_pane_dock = self.session.view.styles_pane_dock;
+         ui.check_spelling = self.session.view.proofing;
+         ui.keyboard = Shortcuts(self.session.keymap().clone());
+@@ -81,6 +82,7 @@ impl WordApp {
+         self.session.view.dark_mode = self.ui.dark_page;
+         self.session.view.numeral = self.ui.numerals;
+         self.session.view.nav_pane = self.ui.nav_pane;
++        self.session.view.ruler = self.ui.ruler;
+         self.session.view.styles_pane_dock = self.ui.styles_pane_dock;
+         self.session.view.proofing = self.ui.check_spelling;
+         self.session.prefs.check_spelling = self.ui.check_spelling;
+diff --git a/crates/ui-egui/src/prefs.rs b/crates/ui-egui/src/prefs.rs
+index 777944640..9452625e8 100644
+--- a/crates/ui-egui/src/prefs.rs
++++ b/crates/ui-egui/src/prefs.rs
+@@ -74,6 +74,9 @@ pub struct Prefs {
+     /// View › Navigation Pane: open or closed as the person left it, kept between runs (#2526).
+     /// The session owns it while running (see [`crate::WordApp::prefs`]).
+     pub nav_pane: bool,
++    /// View › Ruler (File › Options › Show rulers), kept between runs (#4027). The session owns it while
++    /// running (see [`crate::WordApp::prefs`]).
++    pub ruler: bool,
+     /// Where the Styles pane sits (#1756). The session owns it while running (see [`crate::WordApp::prefs`]).
+     #[serde(deserialize_with = "crate::lenient_styles_pane_dock")]
+     pub styles_pane_dock: wordcraft_engine::StylesPaneDock,
+@@ -219,6 +222,7 @@ impl Default for Prefs {
+             legacy_dark: None,
+             nav_tab: "headings".into(),
+             nav_pane: false,
++            ruler: true,
+             styles_pane_dock: wordcraft_engine::StylesPaneDock::Right,
+             styles_pane_float: None,
+             styles_pane_width: None,
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index 03ab3c388..2724f20b4 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -4066,6 +4066,29 @@ fn navigation_pane_visibility_survives_restart() {
+     assert!(!old.session.view.nav_pane, "no saved value: closed");
+ }
+ 
++/// #4027: the ruler turned off, in File › Options or on the View tab, is off at the next launch and in the
++/// documents opened there; settings from before it was saved show it.
++#[test]
++fn ruler_visibility_survives_restart() {
++    let mut first = app();
++    assert!(first.session.view.ruler);
++    first.run("view.ruler", json!({"value": false})).unwrap();
++    let saved = serde_json::to_vec(&first.prefs()).unwrap();
++    let mut second = app();
++    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
++    assert!(!second.session.view.ruler, "off stays off");
++    second.run("file.new", json!({})).unwrap();
++    assert!(!second.session.view.ruler, "in a new document too");
++    second.run("view.ruler", json!({"value": true})).unwrap();
++    let saved = serde_json::to_vec(&second.prefs()).unwrap();
++    let mut third = app();
++    third.apply_prefs(serde_json::from_slice(&saved).unwrap());
++    assert!(third.session.view.ruler, "on again stays on");
++    let mut old = app();
++    old.apply_prefs(serde_json::from_str(r#"{"navTab": "headings"}"#).unwrap());
++    assert!(old.session.view.ruler, "no saved value: shown");
++}
++
+ /// #8812: the Numerals choice (File › Options › Advanced) is the one in use at the next launch, a
+ /// new or reopened document keeps it, and settings from before it was saved, or with junk in
+ /// it, start at the default.
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index e25d63db8..7ab6df270 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -278,6 +278,7 @@ impl WordApp {
+             touchpad_scroll_speed: _,
+             integrations: _,
+             nav_pane: _,
++            ruler: _,
+             show_discord: _,
+             author: _,
+             language: _,

@@ -1,0 +1,737 @@
+diff --git a/crates/engine/src/cmd/moves.rs b/crates/engine/src/cmd/moves.rs
+index 3c6c6c632..6713836a7 100644
+--- a/crates/engine/src/cmd/moves.rs
++++ b/crates/engine/src/cmd/moves.rs
+@@ -6,7 +6,7 @@
+ use std::collections::BTreeSet;
+ 
+ use wordcraft_doc::edit::Fragment;
+-use wordcraft_doc::{Pos, Revision, RevisionKind, StoryRef};
++use wordcraft_doc::{Block, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+ 
+ use super::{now_iso, track_delete_as};
+ use crate::{CmdError, Selection, Session};
+@@ -90,6 +90,111 @@ pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
+     Some((s.doc.revisions.len() - 1) as u32)
+ }
+ 
++/// Under Track Changes, moves body paragraphs `start..end` before body block `before` (or to the
++/// end, `before` = the number of blocks), as Word records a heading dragged in the Navigation
++/// pane: the paragraphs stay where they were, marked moved away (`w:moveFrom`), and a copy of
++/// them lands at `before`, marked moved there (`w:moveTo`); with Track moves off, a deletion and
++/// an insertion. Returns the body index the copy starts at. Sections holding a table or a pending
++/// deletion are refused.
++pub fn move_blocks_tracked(s: &mut Session, start: usize, end: usize, before: usize) -> Result<usize, CmdError> {
++    let len = s.doc.body.len();
++    let n = end.saturating_sub(start);
++    if n == 0 || end > len || before > len || (start..=end).contains(&before) {
++        return Err(CmdError::Failed("nothing to move there".into()));
++    }
++    let at_end = before == len;
++    if at_end && !matches!(s.doc.body.last().map(|b| &**b), Some(Block::Para(_))) {
++        return Err(CmdError::Failed("the document has to end with a paragraph".into()));
++    }
++    let src: Vec<Paragraph> = s
++        .doc
++        .body
++        .get(start..end)
++        .and_then(|bl| bl.iter().map(|b| b.as_para().cloned()).collect())
++        .ok_or_else(|| CmdError::Failed("with Track Changes on, a heading whose content holds a table doesn't move".into()))?;
++    // `track_delete_as` skips runs and paragraph marks that already carry a pending deletion,
++    // which would leave those deletions stranded at the source once the move is accepted (and
++    // duplicate them if later rejected). Refuse until pending deletions in the section are resolved.
++    let has_pending_del = src.iter().any(|p| p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some()))
++        || (end == len && start.checked_sub(1).and_then(|i| s.doc.body.get(i)?.as_para()).is_some_and(|p| p.mark.del.is_some()));
++    if has_pending_del {
++        return Err(CmdError::Failed("with Track Changes on, accept or reject pending deletions in this section before moving it".into()));
++    }
++    let last_len = src.last().map(Paragraph::len).unwrap_or(0);
++    let frag = s.doc.copy_range(&Pos::body(start, 0), &Pos::body(end - 1, last_len));
++    if frag.blocks.len() != n || !frag.blocks.iter().all(|b| matches!(b, Block::Para(_))) {
++        return Err(CmdError::Failed("this content can't be moved with Track Changes on".into()));
++    }
++    // The two ends of the move, linked by a name no other move has.
++    let (from, to) = if s.doc.settings.track_moves {
++        let taken: BTreeSet<&str> = s.doc.revisions.iter().filter_map(|r| r.move_name.as_deref()).collect();
++        let name = (1..).map(|k: u64| format!("move{k}")).find(|k| !taken.contains(k.as_str()));
++        let utc = now_iso();
++        let mut push = |kind| {
++            let mut rev = crate::cmd::made_revision(kind, s.author.clone(), utc.clone());
++            rev.move_name = name.clone();
++            s.doc.revisions.push(rev);
++            (s.doc.revisions.len() - 1) as u32
++        };
++        (push(RevisionKind::Delete), push(RevisionKind::Insert))
++    } else {
++        (super::new_revision(s, RevisionKind::Delete), super::new_revision(s, RevisionKind::Insert))
++    };
++    // The copy goes into a new empty paragraph, so each moved paragraph lands with its own mark
++    // and nothing merges into the paragraphs around it; text boxes get stories of their own.
++    s.doc.insert_block(StoryRef::Body, &Path::top(before), Block::Para(Paragraph::new()))?;
++    s.doc.insert_fragment(&Pos::body(before, 0), &frag)?;
++    if s.doc.body.len() != len + n {
++        return Err(CmdError::Failed("this content can't be moved with Track Changes on".into()));
++    }
++    // Appending at the end of the document marks the preceding paragraph's mark as inserted and
++    // leaves the copy's last mark original (as `paste::insert` does), so rejecting the move joins
++    // the appended paragraphs back into that preceding paragraph instead of leaving an empty
++    // trailing heading.
++    if at_end && let Some(prev_idx) = before.checked_sub(1) {
++        let prev = s.doc.para_mut(StoryRef::Body, &Path::top(prev_idx))?;
++        prev.mark.ins = Some(to);
++        prev.mark.del = None;
++        prev.touch();
++    }
++    for (k, p) in src.iter().enumerate() {
++        let d = s.doc.para_mut(StoryRef::Body, &Path::top(before + k))?;
++        d.props = p.props.clone();
++        d.mark = p.mark.clone();
++        d.section = None;
++        for run in &mut d.runs {
++            run.props.ins = Some(to);
++            run.props.fmt_change = None;
++        }
++        d.mark.ins = if at_end && k + 1 == n { None } else { Some(to) };
++        d.mark.del = None;
++        d.mark.fmt_change = None;
++        d.touch();
++    }
++    // The paragraphs where they were, now after or before the copy.
++    let (src_start, after) = if before < start { (start + n, true) } else { (start, false) };
++    let src_end = src_start + n;
++    let (a, b) = if src_end < s.doc.body.len() {
++        (Pos::body(src_start, 0), Pos::body(src_end, 0))
++    } else {
++        // At the end of the document the last paragraph mark can't go: the mark before the
++        // paragraphs goes instead, so accepting leaves no empty paragraph behind (as in Word).
++        let prev = src_start.checked_sub(1).and_then(|i| s.doc.body.get(i).and_then(|b| b.as_para()).map(|p| Pos::body(i, p.len())));
++        (prev.unwrap_or_else(|| Pos::body(src_start, 0)), Pos::body(src_end - 1, last_len))
++    };
++    let blocks = s.doc.body.len();
++    track_delete_as(s, &a, &b, from)?;
++    // Removing this author's own insertions there may have joined paragraphs before the copy.
++    let at = if after { before } else { before.saturating_sub(blocks.saturating_sub(s.doc.body.len())) };
++    // Nothing was left to move away (it was all this author's own insertion): an insertion.
++    if !in_use(s, from)
++        && let Some(r) = s.doc.revisions.get_mut(to as usize)
++    {
++        r.move_name = None;
++    }
++    Ok(at)
++}
++
+ /// The move names and revision IDs in `a..b` (and on the paragraph marks it
+ /// covers; `caret_mark` = the mark of the paragraph at that path, for a caret before it).
+ pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
+diff --git a/crates/engine/src/cmd/outline.rs b/crates/engine/src/cmd/outline.rs
+index 681cf9386..a9ab72d7c 100644
+--- a/crates/engine/src/cmd/outline.rs
++++ b/crates/engine/src/cmd/outline.rs
+@@ -55,6 +55,7 @@ fn run_joined(s: &mut Session, id: &str) -> CmdResult {
+ 
+ const LEVEL: &str = r#"{"level": 1-9 | "body"}"#;
+ const BLOCK: &str = r#"{"block"?: body paragraph index (default: the selection)}"#;
++const MOVE: &str = r#"{"block": body paragraph index of a heading, "before": body paragraph index of another heading | "end"} (the heading moves with everything under it)"#;
+ 
+ pub fn specs() -> Vec<CommandSpec> {
+     vec![
+@@ -99,6 +100,8 @@ pub fn specs() -> Vec<CommandSpec> {
+             .params(BLOCK)
+             .when(in_outline)
+             .pure(),
++        // Dragging a heading in the Navigation pane: in any view, by index rather than selection.
++        CommandSpec::new("outline.moveSubtree", "Move Heading and Content", "Navigation Pane", move_subtree).params(MOVE),
+         CommandSpec::new("outline.showLevel", "Show Level", "Outlining › Outline Tools", |s, v| {
+             let level = match v.get("level") {
+                 Some(Value::String(a)) if a.eq_ignore_ascii_case("all") => 0,
+@@ -356,6 +359,84 @@ fn select_subtree(s: &mut Session, v: &Value) -> CmdResult {
+     sel_result(s)
+ }
+ 
++/// A heading's body block index from parameter `key`: a number naming a heading.
++fn heading_param(levels: &[u8], v: &Value, key: &str) -> Result<usize, CmdError> {
++    let i = match v.get(key) {
++        Some(x) => x.as_u64().map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
++        None => return Err(CmdError::Params(format!("`{key}` is required: {MOVE}"))),
++    };
++    match i {
++        Some(i) if levels.get(i).is_some_and(|l| *l < BODY) => Ok(i),
++        _ => Err(CmdError::Params(format!("`{key}` must be the body paragraph index of a heading: {MOVE}"))),
++    }
++}
++
++/// Move Heading and Content (dragging a heading in the Navigation pane, as in Word): heading
++/// `block` and everything under it, down to the next heading of its level or higher, go before
++/// heading `before` (or to the end of the document). Levels don't change. One undo step; with
++/// Track Changes on it is recorded as a move. The caret ends at the start of the moved heading.
++fn move_subtree(s: &mut Session, v: &Value) -> CmdResult {
++    let levels = ol::levels(&s.doc);
++    let len = levels.len();
++    let start = heading_param(&levels, v, "block")?;
++    let before = match v.get("before") {
++        Some(Value::String(e)) if e.eq_ignore_ascii_case("end") => len,
++        _ => heading_param(&levels, v, "before")?,
++    };
++    let end = ol::subtree_end(&levels, start).clamp(start + 1, len);
++    if before > start && before < end {
++        return Err(CmdError::Failed("a heading can't move into its own content".into()));
++    }
++    if before == start || before == end {
++        return Err(CmdError::Failed("the heading is already there".into()));
++    }
++    let moved = s.doc.body.get(start..end).ok_or_else(|| CmdError::Failed("bad range".into()))?;
++    if moved.iter().any(|b| b.as_para().is_some_and(|p| p.section.is_some())) {
++        return Err(CmdError::Failed("a heading whose content holds a section break doesn't move".into()));
++    }
++    // The document ends with a paragraph that carries no section break: what ends it after the
++    // move must too.
++    let last = if before == len {
++        end - 1
++    } else if end == len {
++        start.saturating_sub(1)
++    } else {
++        len - 1
++    };
++    if !s.doc.body.get(last).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_none()) {
++        return Err(CmdError::Failed("the document has to end with a paragraph".into()));
++    }
++    // A content control reaching across either end of the content, or across the place it
++    // lands, would be cut in two.
++    let block_of = |p: &Pos| p.path.0.first().map(|i| *i as usize);
++    for r in s.doc.control_ranges(StoryRef::Body) {
++        let (Some(a), Some(b)) = (block_of(&r.start), block_of(&r.end)) else { continue };
++        if (start..end).contains(&a) != (start..end).contains(&b) || (a < before && before <= b) {
++            return Err(CmdError::Failed("a content control is in the way".into()));
++        }
++    }
++    let a = Pos::body(start, 0);
++    let b = block_end(&s.doc, end - 1);
++    super::controls::check_delete(s, &a, &b)?;
++    let at = if s.doc.settings.track_changes {
++        super::moves::move_blocks_tracked(s, start, end, before)?
++    } else {
++        // The blocks themselves move, with everything anchored in them.
++        let n = end - start;
++        let (range, at) = if before < start { (before..end, before) } else { (start..before, before - n) };
++        let slice = s.doc.body.get_mut(range).ok_or_else(|| CmdError::Failed("bad range".into()))?;
++        if before < start {
++            slice.rotate_right(n);
++        } else {
++            slice.rotate_left(n);
++        }
++        at
++    };
++    s.sel = Selection::caret(s.doc.clamp(&Pos::body(at, 0)));
++    s.goal_x = None;
++    sel_result(s)
++}
++
+ /// Apply Heading `level` (or body text, `None`) to the selected paragraphs.
+ fn set_levels(s: &mut Session, level: Option<u8>) -> CmdResult {
+     let (a, b) = s.sel.ordered();
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index 92f79a411..e501ec49d 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -24,6 +24,7 @@ mod home_borders_cells;
+ mod ime_noop;
+ mod linked_styles;
+ mod normal_template;
++mod outline_move;
+ mod page_number_formats_in_lists;
+ mod para_tools;
+ mod paragraph_sort;
+diff --git a/crates/engine/src/tests/outline_move.rs b/crates/engine/src/tests/outline_move.rs
+new file mode 100644
+index 000000000..ff0f14914
+--- /dev/null
++++ b/crates/engine/src/tests/outline_move.rs
+@@ -0,0 +1,243 @@
++//! Moving a heading and its content (`outline.moveSubtree`, #4288): untracked block rotation,
++//! invalid-target validation, and tracked moves (including end-of-document reject and pending
++//! deletions).
++
++use serde_json::{Value, json};
++use wordcraft_doc::{Pos, StoryRef};
++
++use crate::Session;
++
++fn run(s: &mut Session, id: &str, v: Value) -> Value {
++    s.run(id, &v).unwrap_or_else(|e| panic!("{id}({v}): {e}"))
++}
++
++fn text(s: &Session) -> String {
++    s.doc.plain_text(StoryRef::Body)
++}
++
++/// Heading 1 "One", body "a", Heading 2 "Two", body "b", Heading 1 "Three", body "c", Heading 1
++/// "Four", body "d" (Print Layout).
++fn sections_doc() -> Session {
++    let mut s = Session::new(wordcraft_doc::Document::new());
++    run(&mut s, "document.setText", json!({"text": "One\na\nTwo\nb\nThree\nc\nFour\nd"}));
++    for (i, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1"), (6, "Heading1")] {
++        s.sel = crate::Selection::caret(Pos::body(i, 0));
++        run(&mut s, "para.style", json!({"style": style}));
++    }
++    s
++}
++
++/// Each body paragraph's text and style.
++fn styled(s: &Session) -> Vec<(String, String)> {
++    s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| (p.plain_text(), p.props.style.clone().unwrap_or_default())).collect()
++}
++
++/// #4288: dragging a heading in the Navigation pane moves it with everything under it, down to
++/// the next heading of its level or higher, before the heading it is dropped on (or to the end).
++/// Levels stay; one undo puts it back; the caret is at the moved heading.
++#[test]
++fn moving_a_heading_takes_its_content_along() {
++    let mut s = sections_doc();
++    let original = styled(&s);
++    run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": 6}));
++    assert_eq!(text(&s), "Three\nc\nOne\na\nTwo\nb\nFour\nd");
++    assert_eq!(s.sel, crate::Selection::caret(Pos::body(2, 0)));
++    assert_eq!(styled(&s)[4], ("Two".into(), "Heading2".into()), "the subheading keeps its level");
++    run(&mut s, "edit.undo", json!({}));
++    assert_eq!(styled(&s), original, "one undo step");
++    // Up, past a section with a subheading in it.
++    run(&mut s, "outline.moveSubtree", json!({"block": 4, "before": 0}));
++    assert_eq!(text(&s), "Three\nc\nOne\na\nTwo\nb\nFour\nd");
++    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
++    run(&mut s, "edit.undo", json!({}));
++    // A subheading moves alone, to the end, still Heading 2.
++    run(&mut s, "outline.moveSubtree", json!({"block": 2, "before": "end"}));
++    assert_eq!(text(&s), "One\na\nThree\nc\nFour\nd\nTwo\nb");
++    assert_eq!(styled(&s)[6], ("Two".into(), "Heading2".into()));
++    assert_eq!(s.sel, crate::Selection::caret(Pos::body(6, 0)));
++    // The last section moves up before a subheading: it lands inside "One".
++    run(&mut s, "edit.undo", json!({}));
++    run(&mut s, "outline.moveSubtree", json!({"block": 6, "before": 2}));
++    assert_eq!(text(&s), "One\na\nFour\nd\nTwo\nb\nThree\nc");
++    run(&mut s, "edit.undo", json!({}));
++    assert_eq!(styled(&s), original);
++}
++
++/// Moves that make no sense, and junk, change nothing.
++#[test]
++fn moving_a_heading_into_itself_or_by_junk_is_refused() {
++    let mut s = sections_doc();
++    let original = styled(&s);
++    let undo = s.undo_labels();
++    for bad in [
++        json!({"block": 0, "before": 2}),
++        json!({"block": 0, "before": 0}),
++        json!({"block": 0, "before": 4}),
++        json!({"block": 6, "before": "end"}),
++        json!({"block": 1, "before": 4}),
++        json!({"block": 0, "before": 1}),
++        json!({"block": 0}),
++        json!({"before": 4}),
++        json!({"block": 0, "before": "start"}),
++        json!({"block": -1, "before": 4}),
++        json!({"block": 0, "before": u64::MAX}),
++        json!({"block": 99999, "before": "end"}),
++        json!({"block": "0", "before": 4}),
++        json!(null),
++    ] {
++        assert!(s.run("outline.moveSubtree", &bad).is_err(), "{bad}");
++        assert_eq!(styled(&s), original, "{bad}");
++    }
++    assert_eq!(s.undo_labels(), undo, "no undo steps");
++    // A table is no heading. A table under a heading moves with it; with Track Changes on that
++    // isn't done yet, and nothing changes.
++    let mut t = sections_doc();
++    t.sel = crate::Selection::caret(Pos::body(7, 1));
++    run(&mut t, "insert.table", json!({"rows": 1, "cols": 1}));
++    let table = |t: &Session| t.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).unwrap();
++    let at = table(&t);
++    assert!(at > 6);
++    assert!(t.run("outline.moveSubtree", &json!({"block": at, "before": 0})).is_err());
++    run(&mut t, "review.trackChanges", json!({"value": true}));
++    let before = t.doc.body.clone();
++    assert!(t.run("outline.moveSubtree", &json!({"block": 6, "before": 0})).is_err());
++    assert_eq!(t.doc.body, before);
++    run(&mut t, "review.trackChanges", json!({"value": false}));
++    run(&mut t, "outline.moveSubtree", json!({"block": 6, "before": 0}));
++    assert!(table(&t) < 4, "the table moved with its heading");
++    assert!(text(&t).starts_with("Four\n") && text(&t).ends_with("Three\nc"), "{}", text(&t));
++}
++
++/// With Track Changes on the move is recorded as one, as in Word: the content stays where it was,
++/// marked moved away, and lands marked moved there. Accepting either end leaves it moved, with
++/// every paragraph's style as it was; rejecting puts it back; one undo removes the move.
++#[test]
++fn moving_a_heading_under_track_changes_is_a_tracked_move() {
++    let tracked = || {
++        let mut s = sections_doc();
++        run(&mut s, "file.setAuthor", json!({"name": "Ana"}));
++        run(&mut s, "review.trackChanges", json!({"value": true}));
++        run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": 6}));
++        s
++    };
++    let mut s = tracked();
++    assert_eq!(text(&s), "One\na\nTwo\nb\nThree\nc\nOne\na\nTwo\nb\nFour\nd");
++    assert_eq!(s.sel, crate::Selection::caret(Pos::body(6, 0)));
++    let changes = run(&mut s, "review.changes", json!({}));
++    let changes = changes.as_array().unwrap();
++    assert!(!changes.is_empty() && changes.iter().all(|c| c["kind"].as_str().unwrap().starts_with("move") && c["move"] == "move1"), "{changes:?}");
++    let moved = [("Three", "Heading1"), ("c", ""), ("One", "Heading1"), ("a", ""), ("Two", "Heading2"), ("b", ""), ("Four", "Heading1"), ("d", "")];
++    let want: Vec<(String, String)> = moved.iter().map(|(t, st)| (t.to_string(), st.to_string())).collect();
++    // Accepting the end it moved to, or the end it came from.
++    for at in [6, 0] {
++        let mut s = tracked();
++        s.sel = crate::Selection::caret(Pos::body(at, 1));
++        run(&mut s, "review.accept", json!({}));
++        assert_eq!(styled(&s), want, "accepted at block {at}");
++        assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
++    }
++    let mut s = tracked();
++    let original = styled(&sections_doc());
++    s.sel = crate::Selection::caret(Pos::body(6, 1));
++    run(&mut s, "review.reject", json!({}));
++    assert_eq!(styled(&s), original, "rejected");
++    let mut s = tracked();
++    run(&mut s, "edit.undo", json!({}));
++    assert_eq!(styled(&s), original, "one undo step");
++    assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
++    // The last section moved up: accepting leaves no empty paragraph at the end, as in Word.
++    let mut s = sections_doc();
++    run(&mut s, "review.trackChanges", json!({"value": true}));
++    run(&mut s, "outline.moveSubtree", json!({"block": 6, "before": 4}));
++    s.sel = crate::Selection::caret(Pos::body(9, 1));
++    run(&mut s, "review.accept", json!({}));
++    assert_eq!(text(&s), "One\na\nTwo\nb\nFour\nd\nThree\nc");
++    assert_eq!(styled(&s)[7], ("c".into(), String::new()));
++    // Up, and with Track moves off: a deletion and an insertion.
++    let mut s = sections_doc();
++    run(&mut s, "review.trackChanges", json!({"value": true}));
++    run(&mut s, "review.trackingOptions", json!({"trackMoves": false}));
++    run(&mut s, "outline.moveSubtree", json!({"block": 6, "before": 0}));
++    assert_eq!(text(&s), "Four\nd\nOne\na\nTwo\nb\nThree\nc\nFour\nd");
++    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
++    let kinds: Vec<String> =
++        run(&mut s, "review.changes", json!({})).as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
++    assert!(
++        kinds.contains(&"insert".to_string()) && kinds.contains(&"delete".to_string()) && kinds.iter().all(|k| !k.starts_with("move")),
++        "{kinds:?}"
++    );
++    run(&mut s, "review.acceptAll", json!({}));
++    assert_eq!(text(&s), "Four\nd\nOne\na\nTwo\nb\nThree\nc");
++}
++
++/// Moving a section to `"end"` under Track Changes marks the preceding paragraph's mark as
++/// inserted and leaves the appended copy's last mark original, so rejecting the move restores the
++/// exact original document with no trailing empty heading.
++#[test]
++fn tracked_move_to_end_leaves_no_empty_heading_on_reject() {
++    let original = styled(&sections_doc());
++    let moved_end: Vec<(String, String)> =
++        [("Three", "Heading1"), ("c", ""), ("Four", "Heading1"), ("d", ""), ("One", "Heading1"), ("a", ""), ("Two", "Heading2"), ("b", "")]
++            .into_iter()
++            .map(|(t, st)| (t.to_string(), st.to_string()))
++            .collect();
++
++    let tracked_to_end = || {
++        let mut s = sections_doc();
++        run(&mut s, "file.setAuthor", json!({"name": "Ana"}));
++        run(&mut s, "review.trackChanges", json!({"value": true}));
++        run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": "end"}));
++        s
++    };
++
++    // Rejecting at the destination (or at the source) leaves no trailing empty heading.
++    for at in [8, 0] {
++        let mut s = tracked_to_end();
++        s.sel = crate::Selection::caret(Pos::body(at, 1));
++        run(&mut s, "review.reject", json!({}));
++        assert_eq!(styled(&s), original, "rejected at block {at}");
++        assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
++    }
++    // Accepting leaves the section cleanly at the end.
++    let mut s = tracked_to_end();
++    s.sel = crate::Selection::caret(Pos::body(8, 1));
++    run(&mut s, "review.accept", json!({}));
++    assert_eq!(styled(&s), moved_end);
++    assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
++}
++
++/// With Track Changes on, a section holding an unresolved pending deletion (deleted text or a
++/// deleted paragraph break) is refused rather than leaving the deletion stranded at the source
++/// after the move is accepted.
++#[test]
++fn tracked_move_refuses_section_with_pending_deletion() {
++    // Deleted paragraph break by another author inside the section.
++    let mut s = sections_doc();
++    run(&mut s, "review.trackChanges", json!({"value": true}));
++    run(&mut s, "file.setAuthor", json!({"name": "Bob"}));
++    let end = s.doc.body[0].as_para().unwrap().len();
++    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": end}}));
++    run(&mut s, "text.delete", json!({}));
++    run(&mut s, "file.setAuthor", json!({"name": "Ana"}));
++    let before = s.doc.body.clone();
++    assert!(s.run("outline.moveSubtree", &json!({"block": 0, "before": 6})).is_err());
++    assert_eq!(s.doc.body, before, "refused move leaves the document untouched");
++
++    // Deleted text by another author inside the section.
++    let mut s = sections_doc();
++    run(&mut s, "review.trackChanges", json!({"value": true}));
++    run(&mut s, "file.setAuthor", json!({"name": "Bob"}));
++    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 1}}));
++    run(&mut s, "text.delete", json!({}));
++    run(&mut s, "file.setAuthor", json!({"name": "Ana"}));
++    let before = s.doc.body.clone();
++    assert!(s.run("outline.moveSubtree", &json!({"block": 0, "before": 6})).is_err());
++    assert_eq!(s.doc.body, before);
++
++    // Once the pending deletion is rejected (or accepted), the tracked move succeeds.
++    run(&mut s, "review.rejectAll", json!({}));
++    run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": 6}));
++    s.sel = crate::Selection::caret(Pos::body(6, 1));
++    run(&mut s, "review.accept", json!({}));
++    assert_eq!(text(&s), "Three\nc\nOne\na\nTwo\nb\nFour\nd");
++}
+diff --git a/crates/ui-egui/src/panes/nav.rs b/crates/ui-egui/src/panes/nav.rs
+index c0dbcda8b..9fa10b869 100644
+--- a/crates/ui-egui/src/panes/nav.rs
++++ b/crates/ui-egui/src/panes/nav.rs
+@@ -15,6 +15,7 @@ use wordcraft_doc::section::NumFormat;
+ use wordcraft_doc::{Document, Path, Pos, StoryRef};
+ 
+ use super::WordApp;
++use craft::ui::contract::{DragScope, ReorderMove, ReorderRule};
+ 
+ /// The Navigation pane's tabs: the `nav_tab` value and the label's catalog key, in order.
+ const TABS: [(&str, &str); 3] = [("headings", "Headings"), ("pages", "Pages"), ("results", "Results")];
+@@ -241,6 +242,10 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         .natural_height(true)
+         .tree(true)
+         .select(SelectMode::Single)
++        .reorder(ReorderRule::new())
++        .drag_scope(DragScope::Grabbed)
++        .can_drag(|key| items.get(*key).is_some_and(|(p, ..)| body_block(p).is_some()))
++        .accepts_move(|mv| resolve_heading_reorder(&items, &outline.shown, mv).is_some())
+         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
+         .show_items(ui, &outline, &mut |key, _| {
+             let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
+@@ -249,6 +254,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         });
+     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
+     let mut go = None;
++    let mut reorder = None;
+     for event in &out.events {
+         if let CollectionEvent::Open(change) = event {
+             let targets = if change.all { groups.clone() } else { vec![change.key] };
+@@ -260,11 +266,28 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+                     let _ = app.ui.nav_collapsed.insert(path.clone());
+                 }
+             }
++        } else if let CollectionEvent::Reorder(edit) = event {
++            if let Some(mv) = edit.value() {
++                reorder = resolve_heading_reorder(&items, &outline.shown, mv);
++            }
+         } else if let Some(i) = picked_row(event) {
+             go = Some(i);
+         }
+     }
+-    if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
++    if let Some((from, before)) = reorder {
++        let levels = wordcraft_layout::outline::levels(&app.session.doc);
++        let len = levels.len();
++        let end = wordcraft_layout::outline::subtree_end(&levels, from).clamp(from.saturating_add(1), len);
++        let tracked = app.session.doc.settings.track_changes;
++        let target = before.map_or_else(|| json!("end"), |b| json!(b));
++        if app.run("outline.moveSubtree", json!({"block": from, "before": target})).is_ok() {
++            let before_idx = before.unwrap_or(len);
++            let n = end.saturating_sub(from);
++            app.ui.nav_collapsed = app.ui.nav_collapsed.iter().map(|p| moved_path(p, from, n, before_idx, tracked)).collect();
++            app.canvas.nav_to_caret = true;
++            app.canvas.scroll_to_caret = false;
++        }
++    } else if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
+         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
+         // Align the chosen heading's page immediately against this pane, rather
+         // than the indeterminate minimum movement from scroll_to_rect.
+@@ -274,6 +297,78 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+     }
+ }
+ 
++/// Top-level body block index of `path`, or `None` for headings nested inside tables.
++fn body_block(path: &Path) -> Option<usize> {
++    (path.0.len() == 1).then(|| path.last())
++}
++
++/// Maps a `List` reorder of the Headings outline to `outline.moveSubtree`'s `(block, before)`
++/// arguments (`None` for `"end"`), or `None` when the drop would land inside the dragged heading's
++/// own subtree, leave it in place, or originate from a non-body heading.
++pub(super) fn resolve_heading_reorder(items: &[(Path, u8, String)], shown: &[usize], mv: &ReorderMove<usize>) -> Option<(usize, Option<usize>)> {
++    if mv.copy {
++        return None;
++    }
++    let src_item = mv.key;
++    let (src_path, src_level, _) = items.get(src_item)?;
++    let from_block = body_block(src_path)?;
++    let src_pos = shown.iter().position(|&i| i == src_item)?;
++    let insert = if mv.to < src_pos {
++        mv.to
++    } else if mv.to > src_pos {
++        mv.to.checked_add(1)?
++    } else {
++        return None;
++    };
++    // The engine's subtree ends at the next top-level body heading of the same or higher level;
++    // headings inside tables do not terminate it.
++    let own_end_item = items
++        .iter()
++        .enumerate()
++        .skip(src_item.saturating_add(1))
++        .find(|(_, (p, lv, _))| body_block(p).is_some() && *lv <= *src_level)
++        .map_or(items.len(), |(k, _)| k);
++    let target_item = match shown.get(insert) {
++        Some(&i) => {
++            // Only accept gaps directly before a top-level body heading (or at the end), so the
++            // drop line always matches where `outline.moveSubtree` places the section.
++            body_block(&items.get(i)?.0)?;
++            Some(i)
++        }
++        None => None,
++    };
++    match target_item {
++        Some(t) if (src_item..=own_end_item).contains(&t) => None,
++        Some(t) => Some((from_block, body_block(&items.get(t)?.0))),
++        None if own_end_item == items.len() => None,
++        None => Some((from_block, None)),
++    }
++}
++
++/// Remaps a folded heading's `Path` after `n` blocks starting at `start` moved before `before`.
++/// With `tracked` on, the source stays in place and a copy is inserted at `before`, shifting
++/// everything from `before` onward by `n`.
++pub(super) fn moved_path(path: &Path, start: usize, n: usize, before: usize, tracked: bool) -> Path {
++    let Some(&first) = path.0.first() else { return path.clone() };
++    let i = first as usize;
++    let next = if tracked {
++        if i >= before { i.saturating_add(n) } else { i }
++    } else if i >= start && i < start.saturating_add(n) {
++        if before < start { before.saturating_add(i - start) } else { before.saturating_sub(n).saturating_add(i - start) }
++    } else if before < start && i >= before && i < start {
++        i.saturating_add(n)
++    } else if before > start && i >= start.saturating_add(n) && i < before {
++        i.saturating_sub(n)
++    } else {
++        i
++    };
++    let mut out = path.clone();
++    if let Some(slot) = out.0.first_mut() {
++        *slot = next as u32;
++    }
++    out
++}
++
+ /// The body's headings (paragraphs with an outline level) in document order, as (path, level,
+ /// text). A numbered heading starts with the number it shows (`2.1 Method`), as in Word.
+ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
+diff --git a/crates/ui-egui/src/panes/tests.rs b/crates/ui-egui/src/panes/tests.rs
+index c99e738a2..8509ef378 100644
+--- a/crates/ui-egui/src/panes/tests.rs
++++ b/crates/ui-egui/src/panes/tests.rs
+@@ -1251,3 +1251,100 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
+     h.run_steps(3);
+     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
+ }
++
++fn headings_app() -> crate::WordApp {
++    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Kilns\na\nGlazes\nb\nFiring\nc"));
++    for (i, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1")] {
++        s.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(i, 0));
++        s.run("para.style", &serde_json::json!({"style": style})).unwrap();
++    }
++    let mut app = crate::WordApp::new(s, crate::Services::default());
++    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
++    app
++}
++
++/// Press on the heading row labelled `from`, drag it to `to` and, unless `escape` is pressed on
++/// the way, let go there.
++#[cfg(not(target_arch = "wasm32"))]
++fn drag_heading_row(h: &mut egui_kittest::Harness<'static, crate::WordApp>, from: &str, to: egui::Pos2, escape: bool) {
++    use egui_kittest::kittest::Queryable;
++    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
++    let at = h.get_by_label(from).rect().center();
++    h.input_mut().events.extend([egui::Event::PointerMoved(at), button(at, true)]);
++    h.run_steps(2);
++    h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(0.0, -8.0)));
++    h.run_steps(2);
++    h.input_mut().events.push(egui::Event::PointerMoved(to));
++    h.run_steps(2);
++    if escape {
++        press(h, egui::Key::Escape, egui::Modifiers::NONE);
++    }
++    h.input_mut().events.push(button(to, false));
++    h.run_steps(3);
++}
++
++/// #4288: dragging a heading row in Navigation › Headings and letting go above another row moves
++/// the heading with its content (its subheadings and body text) before that heading, in one undo
++/// step; Escape on the way cancels; dropping into its own content does nothing.
++#[test]
++#[cfg(not(target_arch = "wasm32"))]
++fn dragging_a_heading_row_moves_its_section() {
++    use egui_kittest::kittest::Queryable;
++    let text = |h: &egui_kittest::Harness<'static, crate::WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
++    let mut h = pane_harness(headings_app());
++    let kilns = h.get_by_label("Kilns").rect();
++    let above_kilns = egui::pos2(kilns.center().x, kilns.top() + 2.0);
++    drag_heading_row(&mut h, "Firing", above_kilns, true);
++    assert_eq!(text(&h), "Kilns\na\nGlazes\nb\nFiring\nc", "Escape cancelled the drag");
++    drag_heading_row(&mut h, "Firing", above_kilns, false);
++    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
++    assert_eq!(h.state().session.sel.focus, wordcraft_doc::Pos::body(0, 0), "the caret is at the moved heading");
++    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
++    assert_eq!(text(&h), "Kilns\na\nGlazes\nb\nFiring\nc", "one undo step");
++    // Down, past the end: "Kilns" takes "Glazes" (its subheading) and the body text along.
++    h.run_steps(2);
++    let firing = h.get_by_label("Firing").rect();
++    drag_heading_row(&mut h, "Kilns", egui::pos2(firing.center().x, firing.bottom() - 2.0), false);
++    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
++    // Into its own content: nothing moves.
++    h.run_steps(2);
++    let glazes = h.get_by_label("Glazes").rect();
++    drag_heading_row(&mut h, "Kilns", egui::pos2(glazes.center().x, glazes.top() + 2.0), false);
++    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
++}
++
++/// Heading reorder resolution refuses drops inside the dragged section's own content (ignoring
++/// table headings inside it, which the engine does not stop at), and remaps folded heading paths.
++#[test]
++fn heading_reorder_resolution_skips_table_headings_and_own_subtree() {
++    use craft::ui::contract::ReorderMove;
++    use wordcraft_doc::Path;
++
++    let item = |path: Path, level: u8, name: &str| (path, level, name.to_string());
++    // Kilns (block 0, L0), TableH1 (in a table, L0), Glazes (block 3, L1), Firing (block 5, L0).
++    let items = vec![
++        item(Path::top(0), 0, "Kilns"),
++        item(Path(vec![2, 0, 0, 0]), 0, "TableH1"),
++        item(Path::top(3), 1, "Glazes"),
++        item(Path::top(5), 0, "Firing"),
++    ];
++    let shown = [0, 1, 2, 3];
++    let resolve = |key: usize, to: usize| super::nav::resolve_heading_reorder(&items, &shown, &ReorderMove::new(key, vec![key], to, false));
++
++    assert_eq!(resolve(3, 0), Some((5, Some(0))), "Firing above Kilns");
++    assert_eq!(resolve(3, 1), None, "no drop directly above a table heading");
++    assert_eq!(resolve(3, 2), Some((5, Some(3))), "Firing above Glazes");
++    assert_eq!(resolve(3, 3), None, "Firing stays where it is");
++    assert_eq!(resolve(1, 0), None, "a heading inside a table does not move");
++    assert_eq!(resolve(0, 1), None, "Kilns does not stop at TableH1; Glazes is still inside Kilns");
++    assert_eq!(resolve(0, 2), None, "dropping right before Firing is where Kilns already ends");
++    assert_eq!(resolve(0, 3), Some((0, None)), "Kilns moves past Firing to the end");
++    assert_eq!(resolve(2, 0), Some((3, Some(0))), "a subheading moves out of its parent");
++
++    // Folded headings stay folded where their heading went.
++    let moved = |i: usize, tracked: bool| super::nav::moved_path(&Path::top(i), 4, 2, 0, tracked).0[0];
++    assert_eq!((moved(0, false), moved(2, false), moved(4, false), moved(5, false)), (2, 4, 0, 1));
++    assert_eq!((moved(0, true), moved(4, true)), (2, 6));
++    let down = |i: usize| super::nav::moved_path(&Path::top(i), 0, 4, 6, false).0[0];
++    assert_eq!((down(0), down(2), down(4), down(5)), (2, 4, 0, 1));
++}
