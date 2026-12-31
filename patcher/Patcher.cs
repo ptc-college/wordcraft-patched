@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("WordCraft Patcher")]
 [assembly: AssemblyProduct("WordCraft Patcher")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 public class Build
 {
@@ -59,6 +59,37 @@ public static class Logic
     }
 }
 
+/// The ribbon WordCraft takes at its next start: a file in its settings folder. WordCraft keeps the ribbon it replaces.
+public static class Ribbon
+{
+    /// The custom layout: the file beside the patcher when there is one, else the one built in; null when neither is there.
+    public static string Custom()
+    {
+        var beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Custom ribbon.json");
+        if (File.Exists(beside)) return File.ReadAllText(beside);
+        using (var r = Assembly.GetExecutingAssembly().GetManifestResourceStream("ribbon.json"))
+            return r == null ? null : new StreamReader(r).ReadToEnd();
+    }
+
+    /// The change file for `layout`, a saved layout or one of WordCraft's backups; null stands for WordCraft's own ribbon.
+    public static string Change(string layout)
+    {
+        if (layout == null) return "{\"layout\": null}";
+        Dictionary<string, object> d;
+        try { d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(layout); }
+        catch (Exception) { d = null; }
+        if (d == null || !(d.ContainsKey("layout") || d.ContainsKey("tabs"))) throw new Problem("Custom ribbon.json is damaged.");
+        return d.ContainsKey("layout") ? layout : "{\"layout\": " + layout + "}";
+    }
+
+    public static void Leave(string change)
+    {
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WordCraft");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "ribbon-change.json"), change);
+    }
+}
+
 public class Problem : Exception { public Problem(string m) : base(m) { } }
 
 public class PatcherForm : Form
@@ -66,10 +97,16 @@ public class PatcherForm : Form
     const string Source = "https://github.com/ptc-college/wordcraft-patched/releases/latest/download/";
     readonly Label head = new Label(), text = new Label();
     readonly ProgressBar bar = new ProgressBar();
+    readonly GroupBox box = new GroupBox();
+    readonly RadioButton keep = new RadioButton(), own = new RadioButton(), custom = new RadioButton();
+    readonly Label about = new Label();
     readonly Button go = new Button(), close = new Button();
     Build build;
     string exe;
-    bool machine, busy;
+    bool machine, busy, upToDate;
+    /// The build for this computer: Windows records the machine's own processor here, whatever this program runs as.
+    static readonly string Arch = (Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "PROCESSOR_ARCHITECTURE", null) as string ?? "ARM64").ToUpperInvariant();
 
     public PatcherForm()
     {
@@ -77,7 +114,7 @@ public class PatcherForm : Form
         Font = new Font("Segoe UI", 10f);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        ClientSize = new Size(500, 220);
+        ClientSize = new Size(500, 440);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -85,9 +122,19 @@ public class PatcherForm : Form
         head.SetBounds(24, 20, 452, 32); head.Font = new Font("Segoe UI Semibold", 14f);
         text.SetBounds(24, 58, 452, 84);
         bar.SetBounds(24, 144, 452, 8); bar.Visible = false;
-        go.SetBounds(276, 172, 96, 32); go.Visible = false; go.Click += delegate { Run(Install); };
-        close.SetBounds(380, 172, 96, 32); close.Text = "Close"; close.Click += delegate { Close(); };
-        Controls.AddRange(new Control[] { head, text, bar, go, close });
+        go.SetBounds(236, 392, 136, 32); go.Visible = false; go.Click += delegate { if (upToDate) Run(ChangeRibbon); else Run(Install); };
+        close.SetBounds(380, 392, 96, 32); close.Text = "Close"; close.Click += delegate { Close(); };
+        box.Text = "Ribbon"; box.SetBounds(24, 160, 452, 216); box.Visible = false;
+        keep.Text = "Make no change"; keep.SetBounds(16, 28, 420, 26); keep.Checked = true;
+        own.Text = "WordCraft default tabs"; own.SetBounds(16, 56, 420, 26);
+        custom.Text = "Custom ribbon"; custom.SetBounds(16, 84, 420, 26);
+        about.Text = "More intuitive: each tab holds the tools for one job. The tabs are File, Text, Styles, Paragraph, Page, Draw, References, "
+            + "Citations, Review, Developer and View. It also sets the Quick Access Toolbar.\n\nThe ribbon you have now is backed up first.";
+        about.SetBounds(34, 112, 404, 98); about.ForeColor = Color.DimGray; about.Font = new Font("Segoe UI", 9f);
+        box.Controls.AddRange(new Control[] { keep, own, custom, about });
+        custom.Enabled = Ribbon.Custom() != null;
+        foreach (var b in new[] { keep, own, custom }) b.CheckedChanged += delegate { if (upToDate && !busy) go.Visible = !keep.Checked; };
+        Controls.AddRange(new Control[] { head, text, bar, box, go, close });
         AcceptButton = go; CancelButton = close;
         FormClosing += (s, e) => { if (busy) e.Cancel = true; };
         Shown += delegate { Run(Look); };
@@ -98,6 +145,7 @@ public class PatcherForm : Form
         Invoke((Action)delegate
         {
             head.Text = h; text.Text = t;
+            box.Visible = button != null || upToDate;
             go.Visible = button != null; if (button != null) { go.Text = button; go.Focus(); }
         });
     }
@@ -119,7 +167,7 @@ public class PatcherForm : Form
             try { work(); }
             catch (Problem p) { Say("Nothing was changed", p.Message, build == null ? null : "Try again"); }
             catch (Exception e) { Say("Something went wrong", e.Message, build == null ? null : "Try again"); }
-            BeginInvoke((Action)delegate { busy = false; close.Enabled = true; bar.Visible = false; });
+            BeginInvoke((Action)delegate { busy = false; close.Enabled = true; bar.Visible = false; if (upToDate) { go.Text = "Change ribbon"; go.Visible = !keep.Checked; } });
         }) { IsBackground = true }.Start();
     }
 
@@ -144,8 +192,9 @@ public class PatcherForm : Form
     {
         Say("Checking…", "Looking for your copy of WordCraft and the newest patched version.");
         Find();
+        if (Arch != "ARM64" && Arch != "AMD64") throw new Problem("There is no patched WordCraft for this computer's processor.");
         string json;
-        try { using (var web = new WebClient()) json = web.DownloadString(Source + "latest.json"); }
+        try { using (var web = new WebClient()) json = web.DownloadString(Source + (Arch == "ARM64" ? "latest.json" : "latest-x64.json")); }
         catch (WebException e)
         {
             var r = e.Response as HttpWebResponse;
@@ -161,7 +210,8 @@ public class PatcherForm : Form
             case Step.NotInstalled:
                 Say("WordCraft " + build.Version + " is ready", "WordCraft was not found on this computer. This installs the patched version.", "Install"); break;
             case Step.UpToDate:
-                Say("You're up to date", "WordCraft " + build.Version + " is installed and patched, and there is no newer patched version."); break;
+                upToDate = true;
+                Say("You're up to date", "WordCraft " + build.Version + " is installed and patched, and there is no newer patched version. You can still change its ribbon here."); break;
             case Step.InstalledIsNewer:
                 Say("Nothing to install", "You have WordCraft " + mine + ". The newest patched version is " + build.Version
                     + ", which is older. Either the patched build isn't ready yet, or the changes don't fit your version."); break;
@@ -202,7 +252,26 @@ public class PatcherForm : Form
         if (exe == null || Logic.Sha(exe) != build.ExeSha256)
             throw new Exception("The installer finished, but the patched WordCraft isn't in place. Its log is " + log);
         try { File.Delete(msi); } catch (IOException) { }
-        Say("Done", "WordCraft " + build.Version + " is installed and patched.\n\nIf the ribbon is always open, press Ctrl+F1 in WordCraft once.");
+        var ribbon = Choice();
+        if (ribbon != null) Ribbon.Leave(ribbon);
+        Invoke((Action)delegate { upToDate = true; keep.Checked = true; });
+        Say("Done", "WordCraft " + build.Version + " is installed and patched." + (ribbon == null ? "" : " The new ribbon shows when you open it.") + "\n\nIf the ribbon is always open, press Ctrl+F1 in WordCraft once.");
+    }
+
+    /// The ribbon change picked, null for none.
+    string Choice()
+    {
+        return (string)Invoke((Func<string>)(() => keep.Checked ? null : Ribbon.Change(custom.Checked ? Ribbon.Custom() : null)));
+    }
+
+    void ChangeRibbon()
+    {
+        var ribbon = Choice();
+        if (ribbon == null) return;
+        Ribbon.Leave(ribbon);
+        var open = Running();
+        Invoke((Action)delegate { keep.Checked = true; });
+        Say("Ribbon ready", open ? "Close WordCraft and open it again to see it." : "It shows the next time you open WordCraft.");
     }
 
     bool Running()

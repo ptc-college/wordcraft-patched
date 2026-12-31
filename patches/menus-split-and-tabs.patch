@@ -1,0 +1,2719 @@
+diff --git a/apps/wordcraft/src/main.rs b/apps/wordcraft/src/main.rs
+index 03dbe358c52f2bb4d7a28fe0cee34a81edc2ae23..1533a7692350661c93818fa8236862a0cd10adf4 100644
+--- a/apps/wordcraft/src/main.rs
++++ b/apps/wordcraft/src/main.rs
+@@ -986,6 +986,12 @@ fn main() -> eframe::Result {
+             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+         }
+         let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
++        // A ribbon the patcher left for this start.
++        if prefs::enabled()
++            && let Some(dir) = wordcraft_control_key::settings_dir()
++        {
++            wordcraft_ui_egui::ribbon::change::take_change(&mut app, &dir);
++        }
+         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
+         if let Some(state) = &cc.wgpu_render_state {
+             let info = state.adapter.get_info();
+diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
+index 3170f03f92d727d44b60d317af6d6eae690723cf..96ae2f094ee0dc22744e90b18190c2efafc21ea6 100644
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -15,6 +15,7 @@ pub mod edit;
+ pub mod equation;
+ pub mod fields;
+ pub mod file;
++pub mod find_format;
+ pub mod find_pattern;
+ pub mod fmt_revisions;
+ pub mod font;
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index 32d097296dba7a7e35aa1c7af6d6a6b6f6ffe304..74b1177a46012ff2772d1a7ad03bd2784e527a09 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -4,6 +4,7 @@ use serde_json::{Value, json};
+ use wordcraft_doc::edit::Fragment;
+ use wordcraft_doc::{Path, Pos, StoryRef};
+ 
++use super::find_format::FindFormat;
+ use super::{find_pattern, pos_json, sel_result};
+ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
+ 
+@@ -619,7 +620,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
+     let with_rep = !matches!(mode, SearchMode::Find);
+     let f = &s.find;
+     if f.query.is_empty() {
+-        return Ok(Vec::new());
++        let by_format = matches!(mode, SearchMode::Find) && !f.format.is_empty();
++        return Ok(if by_format { f.format.all(s, story) } else { Vec::new() });
+     }
+     let opts = find_opts(f);
+     let c = find_pattern::compile(&f.query, &opts).map_err(CmdError::Params)?;
+@@ -737,6 +739,9 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
+                     continue;
+                 }
+                 let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
++                if !f.format.covers(s, &a, &b) {
++                    continue;
++                }
+                 // A protected match neither uses a replacement slot nor changes the text
+                 // that determines the curl of the next quote.
+                 if regions.as_mut().is_some_and(|ranges| !in_editable_region(ranges, &a, &b)) {
+@@ -819,6 +824,9 @@ fn read_opts(s: &mut Session, v: &Value) {
+     if let Some(t) = p::str(v, "with") {
+         s.find.replace = t.to_string();
+     }
++    if let Some(f) = v.get("format") {
++        s.find.format = FindFormat::from_value(f).unwrap_or_default();
++    }
+ }
+ 
+ fn find(s: &mut Session, v: &Value) -> CmdResult {
+@@ -961,7 +969,9 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
+         if value.is_null() {
+             continue;
+         }
+-        if SEARCH_STR_PARAMS.contains(&key.as_str()) {
++        if key == "format" {
++            FindFormat::from_value(value).map_err(CmdError::Params)?;
++        } else if SEARCH_STR_PARAMS.contains(&key.as_str()) {
+             if !value.is_string() {
+                 return Err(CmdError::Params(format!("`{key}` must be a string")));
+             }
+@@ -976,7 +986,7 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
+     }
+     if let Some(key) = params.keys().find(|key| {
+         let k = key.as_str();
+-        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
++        k != "format" && !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+     }) {
+         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+     }
+diff --git a/crates/engine/src/cmd/find_format.rs b/crates/engine/src/cmd/find_format.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..610be42dadd1ffc17285c8439e6a28b1785a7d31
+--- /dev/null
++++ b/crates/engine/src/cmd/find_format.rs
+@@ -0,0 +1,202 @@
++//! Find by formatting: the font, size, style and so on that Advanced Find limits its matches to, as Word's Format
++//! button does. A format alone, with no text, finds the text that has it.
++
++use serde_json::Value;
++use wordcraft_doc::props::{Align, Underline};
++use wordcraft_doc::{Paragraph, Pos, StoryRef};
++
++use super::edit::Found;
++use crate::Session;
++
++/// The formatting a match must have; a part left `None` may be anything.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct FindFormat {
++    /// The id of the paragraph style or character style.
++    pub style: Option<String>,
++    pub font: Option<String>,
++    pub size: Option<f32>,
++    pub bold: Option<bool>,
++    pub italic: Option<bool>,
++    pub underline: Option<bool>,
++    pub align: Option<Align>,
++}
++
++const ALIGNS: [(&str, Align); 4] = [("left", Align::Left), ("center", Align::Center), ("right", Align::Right), ("justify", Align::Justify)];
++
++impl FindFormat {
++    pub fn is_empty(&self) -> bool {
++        *self == Self::default()
++    }
++
++    /// Reads the `format` parameter of the search commands: an object of the parts wanted.
++    pub(crate) fn from_value(v: &Value) -> Result<Self, String> {
++        let Some(o) = v.as_object() else { return Err("`format` must be an object".into()) };
++        let mut f = Self::default();
++        for (k, v) in o.iter().filter(|(_, v)| !v.is_null()) {
++            let text = || v.as_str().map(str::to_string).ok_or_else(|| format!("`format.{k}` must be a string"));
++            let flag = || v.as_bool().ok_or_else(|| format!("`format.{k}` must be a boolean"));
++            match k.as_str() {
++                "style" => f.style = Some(text()?),
++                "font" => f.font = Some(text()?),
++                "size" => f.size = Some(v.as_f64().ok_or("`format.size` must be a number of points")? as f32),
++                "bold" => f.bold = Some(flag()?),
++                "italic" => f.italic = Some(flag()?),
++                "underline" => f.underline = Some(flag()?),
++                "align" => {
++                    let name = text()?;
++                    let found = ALIGNS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a);
++                    f.align = Some(found.ok_or_else(|| format!("`format.align` is left, center, right or justify, not `{name}`"))?);
++                }
++                _ => return Err(format!("unknown parameter `format.{k}`")),
++            }
++        }
++        Ok(f)
++    }
++
++    /// The live stretches of `p` (byte ranges) that have this formatting, neighbours joined.
++    fn stretches(&self, s: &Session, p: &Paragraph) -> Vec<(usize, usize)> {
++        let sheet = &s.doc.styles;
++        let para_style = p.props.style.as_deref();
++        if let Some(align) = self.align {
++            let rp = sheet.resolve_para(&p.props);
++            if rp.align.visual(rp.bidi) != align {
++                return Vec::new();
++            }
++        }
++        let by_para = self.style.as_deref().is_none_or(|id| id == para_style.unwrap_or("Normal"));
++        let mut out: Vec<(usize, usize)> = Vec::new();
++        for (r, ch) in p.run_ranges() {
++            if r.is_empty() || ch.del.is_some() || !(by_para || ch.style.as_deref() == self.style.as_deref()) {
++                continue;
++            }
++            let c = sheet.resolve_char(para_style, ch);
++            let fits = self.font.as_deref().is_none_or(|f| f.eq_ignore_ascii_case(&c.font))
++                && self.size.is_none_or(|z| (z - c.size).abs() < 0.05)
++                && self.bold.is_none_or(|b| b == c.bold)
++                && self.italic.is_none_or(|b| b == c.italic)
++                && self.underline.is_none_or(|b| b == (c.underline != Underline::None));
++            if !fits {
++                continue;
++            }
++            match out.last_mut() {
++                Some(last) if last.1 == r.start => last.1 = r.end,
++                _ => out.push((r.start, r.end)),
++            }
++        }
++        out
++    }
++
++    /// Whether all the live text from `a` to `b` has this formatting.
++    pub(super) fn covers(&self, s: &Session, a: &Pos, b: &Pos) -> bool {
++        self.is_empty()
++            || s.doc.para_paths_in(a, b).iter().all(|path| {
++                let Some(p) = s.doc.para(a.story, path) else { return false };
++                let from = if *path == a.path { a.off } else { 0 };
++                let to = if *path == b.path { b.off } else { p.text.len() };
++                let fits = self.stretches(s, p);
++                p.run_ranges().filter(|(_, ch)| ch.del.is_none()).all(|(r, _)| {
++                    let (x, y) = (r.start.max(from), r.end.min(to));
++                    x >= y || fits.iter().any(|(i, j)| *i <= x && y <= *j)
++                })
++            })
++    }
++
++    /// Every stretch of `story` with this formatting, for a search with no text.
++    pub(super) fn all(&self, s: &Session, story: StoryRef) -> Vec<Found> {
++        let mut out = Vec::new();
++        for path in s.doc.para_paths(story) {
++            let Some(p) = s.doc.para(story, &path) else { continue };
++            for (i, j) in self.stretches(s, p) {
++                let at = |off| Pos { story, path: path.clone(), off };
++                out.push(Found { a: at(i), b: at(j), rep: None, keep: true });
++            }
++        }
++        out
++    }
++}
++
++/// The formatting the document's text uses, to choose from.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Used {
++    /// Styles in use, as (id, name).
++    pub styles: Vec<(String, String)>,
++    pub fonts: Vec<String>,
++    pub sizes: Vec<f32>,
++}
++
++pub fn used(s: &Session) -> Used {
++    let sheet = &s.doc.styles;
++    let mut styles = std::collections::BTreeSet::new();
++    let mut fonts = std::collections::BTreeSet::new();
++    let mut sizes = std::collections::BTreeSet::new();
++    for story in s.doc.shown_stories() {
++        for path in s.doc.para_paths(story) {
++            let Some(p) = s.doc.para(story, &path) else { continue };
++            styles.insert(p.props.style.clone().unwrap_or_else(|| "Normal".into()));
++            for (r, ch) in p.run_ranges() {
++                if r.is_empty() || ch.del.is_some() {
++                    continue;
++                }
++                styles.extend(ch.style.clone());
++                let c = sheet.resolve_char(p.props.style.as_deref(), ch);
++                sizes.insert((c.size * 100.0).round() as i64);
++                fonts.insert(c.font);
++            }
++        }
++    }
++    let name = |id: String| {
++        let name = sheet.styles.iter().find(|x| x.id == id).map_or_else(|| id.clone(), |x| x.name.clone());
++        (id, name)
++    };
++    let mut styles: Vec<(String, String)> = styles.into_iter().map(name).collect();
++    styles.sort_by_key(|x| x.1.to_lowercase());
++    Used { styles, fonts: fonts.into_iter().collect(), sizes: sizes.into_iter().map(|z| z as f32 / 100.0).collect() }
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::json;
++
++    use crate::Session;
++
++    fn session() -> Session {
++        let mut s = Session::new(wordcraft_doc::Document::new());
++        for (n, line) in ["Grace alone", "Grace and peace", "Grace again"].into_iter().enumerate() {
++            if n > 0 {
++                s.run("text.newParagraph", &json!({})).unwrap();
++            }
++            s.run("text.insert", &json!({ "text": line })).unwrap();
++        }
++        s.run("edit.find", &json!({"text": "Grace alone"})).unwrap();
++        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
++        s.run("edit.find", &json!({"text": "peace"})).unwrap();
++        s.run("format.font", &json!({"name": "Courier New"})).unwrap();
++        s.run("format.size", &json!({"size": 20})).unwrap();
++        s.run("format.bold", &json!({})).unwrap();
++        s
++    }
++
++    fn count(s: &mut Session, v: serde_json::Value) -> u64 {
++        s.run("edit.advancedFind", &v).unwrap()["count"].as_u64().unwrap()
++    }
++
++    #[test]
++    fn a_search_keeps_to_the_formatting_asked_for_and_finds_it_alone() {
++        let mut s = session();
++        assert_eq!(count(&mut s, json!({"text": "Grace"})), 3);
++        assert_eq!(count(&mut s, json!({"text": "Grace", "format": {"style": "Heading1"}})), 1);
++        assert_eq!(count(&mut s, json!({"text": "", "format": {"font": "courier new", "size": 20, "bold": true}})), 1);
++        assert_eq!(count(&mut s, json!({"text": "", "format": {"font": "Courier New", "bold": false}})), 0);
++        assert_eq!(count(&mut s, json!({"text": "and peace", "format": {"font": "Courier New"}})), 0, "part of it only");
++        assert_eq!(count(&mut s, json!({"text": "", "format": {"style": "Heading1"}})), 1);
++        s.run("edit.findNext", &json!({"text": "", "format": {"font": "Courier New"}})).unwrap();
++        assert_eq!(s.selected_text(), "peace");
++        // Replacing keeps to it too.
++        let r = s.run("edit.replaceAll", &json!({"text": "Grace", "with": "Mercy", "format": {"style": "Heading1"}})).unwrap();
++        assert_eq!(r["replaced"], 1);
++        assert_eq!(count(&mut s, json!({"text": "Grace", "format": null})), 2, "null takes it off");
++        assert!(s.run("edit.find", &json!({"text": "x", "format": {"colour": "red"}})).is_err());
++        let used = super::used(&s);
++        assert!(used.fonts.iter().any(|f| f == "Courier New") && used.styles.iter().any(|x| x.0 == "Heading1") && used.sizes.contains(&20.0));
++    }
++}
+diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
+index 9b66a66ec00ed67d92cff724f2db7000a297bfbf..071d16eb07ba84f99f0267eacc7b13e273b08c2c 100644
+--- a/crates/engine/src/doc_state.rs
++++ b/crates/engine/src/doc_state.rs
+@@ -108,6 +108,9 @@ pub struct FindState {
+     pub match_suffix: bool,
+     pub ignore_punct: bool,
+     pub ignore_space: bool,
++    /// Only text with this formatting (Advanced Find); for the session, not saved.
++    #[serde(skip)]
++    pub format: crate::cmd::find_format::FindFormat,
+     /// Matches from the last search: (start, end).
+     #[serde(skip)]
+     pub results: Vec<(Pos, Pos)>,
+@@ -137,6 +140,7 @@ pub struct FindState {
+ struct SearchKey {
+     query: String,
+     options: [bool; 9],
++    format: crate::cmd::find_format::FindFormat,
+     story: StoryRef,
+     /// Only the matches inside a selection were kept.
+     in_selection: bool,
+@@ -162,6 +166,7 @@ impl FindState {
+                 self.ignore_punct,
+                 self.ignore_space,
+             ],
++            format: self.format.clone(),
+             story,
+             in_selection,
+         };
+diff --git a/crates/engine/src/ribbon.rs b/crates/engine/src/ribbon.rs
+index b0d94d2492f4f47899487f6469c1f3978a8992d5..81ef066536c9daf0ddb583e2cec6aa9ca20a0aca 100644
+--- a/crates/engine/src/ribbon.rs
++++ b/crates/engine/src/ribbon.rs
+@@ -82,6 +82,12 @@ fn built_in(name: &str) -> bool {
+ }
+ 
+ /// Names a custom tab can't have.
++/// A built-in group in a custom one: `group:Tab/key` in its commands stands for the whole group `key` of `Tab`.
++pub fn built_in_group(id: &str) -> Option<(&str, &str)> {
++    let (tab, key) = id.strip_prefix("group:")?.split_once('/')?;
++    (built_in(tab) && !key.is_empty()).then_some((tab, key))
++}
++
+ fn reserved(name: &str) -> bool {
+     TABS.iter().chain(CONTEXTUAL_TABS.iter()).any(|t| same(t, name))
+ }
+@@ -196,7 +202,7 @@ impl RibbonLayout {
+     pub fn retain_known(&mut self, reg: &Registry) {
+         for t in &mut self.tabs {
+             for g in &mut t.groups {
+-                g.commands.retain(|id| reg.get(id).is_some());
++                g.commands.retain(|id| reg.get(id).is_some() || built_in_group(id).is_some());
+             }
+         }
+         if let Some(q) = &mut self.qat {
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6295a5594da81999330ab089a3b32f12da0386d3..d295e83d5b2a8221043a6e5714df53f990380e7b 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -25,6 +25,7 @@ mod frame;
+ mod input;
+ mod pictures;
+ mod prefs;
++pub(crate) mod refit;
+ 
+ #[cfg(test)]
+ pub(crate) use commands::works_without_document;
+@@ -362,6 +363,7 @@ impl WordApp {
+ 
+     /// [`WordApp::logic`] inside the frame's roots, if any.
+     fn frame_logic(&mut self, ctx: &egui::Context) {
++        refit::run(&mut self.chrome.refit, ctx);
+         let lang = i18n::Lang::from_pref(&self.ui.language);
+         if self.ctx.is_none() {
+             theme::set_dark_text_curve(ctx);
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index f9c5ba39b7bdf2fe7ede378ed3c5f688eb0197ef..dd92803b48cde63d49f9b30e866f29960a4c21df 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -716,6 +716,9 @@ impl WordApp {
+         if req.get("toggle").and_then(Value::as_str) == Some("interfaceTheme") {
+             self.ui.theme = if self.ui_is_dark() { theme::Appearance::Light } else { theme::Appearance::Dark };
+         }
++        if req.get("toggle").and_then(Value::as_str) == Some("split") {
++            crate::canvas::split::toggle(self);
++        }
+         if let Some(what) = req.get("open").and_then(Value::as_str) {
+             match what {
+                 "openFile" => self.open_dialog(),
+@@ -924,7 +927,7 @@ impl WordApp {
+             }
+             "ui.paneDock" => return Some(panes::dock_command(self, p)),
+             "ui.collapseRibbon" => {
+-                self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;
++                self.ui.ribbon_collapsed = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.ribbon_collapsed);
+                 json!({"collapsed": self.ui.ribbon_collapsed})
+             }
+             "ui.focusRibbon" => {
+diff --git a/crates/ui-egui/src/app/refit.rs b/crates/ui-egui/src/app/refit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f77eae9a55bcc58e090a0b483cad832bd488c61
+--- /dev/null
++++ b/crates/ui-egui/src/app/refit.rs
+@@ -0,0 +1,74 @@
++//! A window restored maximized on Windows. It is maximized before its title bar is WordCraft's own, for the frame the
++//! system drew then, and keeps that size: a strip of the screen stays bare beside it. Restored and maximized once more,
++//! as a click on its button does, it is measured for the frame it has now.
++
++use egui::{Context, ViewportCommand, ViewportId};
++
++/// Passes the window gets to settle in before it is refitted, and to report itself maximized in.
++const SETTLE: u8 = 4;
++const PATIENCE: u8 = 20;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) enum Refit {
++    #[default]
++    Starting,
++    Pass(u8),
++    Restored(u8),
++    Done,
++}
++
++impl Refit {
++    /// The next state, and what to ask of the window: whether it should be maximized.
++    fn step(self, maximized: bool) -> (Self, Option<bool>) {
++        match self {
++            Refit::Starting => (Refit::Pass(1), None),
++            Refit::Pass(n) if n >= SETTLE && maximized => (Refit::Restored(0), Some(false)),
++            Refit::Pass(n) if n >= PATIENCE => (Refit::Done, None),
++            Refit::Pass(n) => (Refit::Pass(n + 1), None),
++            Refit::Restored(0) => (Refit::Restored(1), None),
++            Refit::Restored(_) => (Refit::Done, Some(true)),
++            Refit::Done => (Refit::Done, None),
++        }
++    }
++}
++
++/// Runs the refit of the app's first window, a step in each pass until it is done.
++pub(super) fn run(state: &mut Refit, ctx: &Context) {
++    if !cfg!(target_os = "windows") || *state == Refit::Done || ctx.viewport_id() != ViewportId::ROOT {
++        return;
++    }
++    let (maximized, full) = ctx.input(|i| (i.viewport().maximized == Some(true), i.viewport().fullscreen == Some(true)));
++    let (next, ask) = if full { (Refit::Done, None) } else { state.step(maximized) };
++    *state = next;
++    if let Some(on) = ask {
++        ctx.send_viewport_cmd(ViewportCommand::Maximized(on));
++    }
++    if next != Refit::Done {
++        ctx.request_repaint();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Refit;
++
++    fn asked(maximized: bool) -> Vec<bool> {
++        let (mut state, mut window, mut out) = (Refit::default(), maximized, Vec::new());
++        for _ in 0..60 {
++            let (next, ask) = state.step(window);
++            state = next;
++            if let Some(on) = ask {
++                window = on;
++                out.push(on);
++            }
++        }
++        assert_eq!(state, Refit::Done);
++        out
++    }
++
++    #[test]
++    fn a_window_that_opens_maximized_is_maximized_afresh_once_and_another_is_left_alone() {
++        assert_eq!(asked(true), [false, true]);
++        assert!(asked(false).is_empty());
++    }
++}
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index f1c52e7323ce4d4c76687a279a8fc701e2070566..a5032a15995852695527010da3354de3254909d1 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -52,6 +52,7 @@ mod reading_metrics;
+ mod revision_tip;
+ pub(crate) mod rulers;
+ mod source;
++pub(crate) mod split;
+ mod story;
+ 
+ pub use balloons::{deselect_balloon, select_balloon};
+@@ -880,6 +881,9 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
+ 
+ /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
+ pub fn show(app: &mut WordApp, ui: &mut Ui) {
++    if split::show(app, ui) {
++        return;
++    }
+     let full = ui.available_rect_before_wrap();
+     let Some(metrics) = reading_metrics::read(ui) else { return };
+     let side = app.canvas.page_side.unwrap_or(0.0);
+@@ -987,7 +991,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
+             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
+             if let Some(pass) = body.pass {
+                 ran = true;
+-                let response = run_page_tool(app, ui, layout, body, pass);
++                let mut response = run_page_tool(app, ui, layout, body, pass);
++                // The ribbon dropped down over the page answers the right clicks on it.
++                if response.context.as_ref().is_some_and(|r| !matches!(r.source, ContextSource::Key) && app.chrome.peek.covers(r.at)) {
++                    response.context = None;
++                }
+                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
+                 // the menu acts on it (the page tool takes the primary button only).
+                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
+diff --git a/crates/ui-egui/src/canvas/split.rs b/crates/ui-egui/src/canvas/split.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..65c72a6dede8d1606b375de0a9fadd983f4ed345
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/split.rs
+@@ -0,0 +1,197 @@
++//! View › Split: the document in two views, one over the other, each scrolled on its own. The view last clicked is the
++//! window's page ([`WordApp::canvas`]): the keyboard, the ribbon and the commands go to it. The other view's state
++//! waits here and changes places with it while that view is drawn, and for good when a click makes it the active one.
++
++use craft::ui::canvas::{PanePress, SplitAt, SplitLayout, SplitViews};
++use craft::ui::contract::Bind;
++use egui::Ui;
++
++use super::CanvasState;
++use crate::WordApp;
++
++#[derive(Default)]
++pub(crate) struct Split {
++    on: bool,
++    at: SplitAt,
++    /// Which view is the active one: 0 the upper, 1 the lower.
++    active: usize,
++    /// The other view, and the document it was last shown with.
++    other: Option<(u64, Box<CanvasState>)>,
++}
++
++impl Split {
++    pub(crate) fn is_on(&self) -> bool {
++        self.on
++    }
++}
++
++/// Splits the window, or takes the split away and leaves the active view.
++pub(crate) fn toggle(app: &mut WordApp) {
++    let split = &mut app.chrome.split;
++    split.on = !split.on;
++    split.other = None;
++    split.active = 0;
++    split.at = SplitAt::default();
++}
++
++/// A view of the document that starts where the window's page is.
++fn second(app: &WordApp) -> Box<CanvasState> {
++    Box::new(CanvasState { view: app.canvas.view.clone(), focus_pending: false, ..CanvasState::default() })
++}
++
++/// Exchanges the window's page with `other`. What the user chose for the window (colours, pens, the tab stop to set)
++/// and its comments are the same in both, so they stay.
++fn swap(app: &mut WordApp, other: &mut CanvasState) {
++    macro_rules! keep {
++        ($($field:ident),* $(,)?) => { $(std::mem::swap(&mut app.canvas.$field, &mut other.$field);)* };
++    }
++    std::mem::swap(&mut app.canvas, other);
++    keep!(
++        comments,
++        comment_draft_id,
++        pending_comment_focus,
++        pane_comment,
++        last_highlight,
++        last_font_color,
++        last_shading,
++        highlighter,
++        open_url,
++        tab_kind,
++        table_tool,
++        crop,
++        link_from,
++        keep_view,
++    );
++}
++
++/// Draws the two views; false when the window isn't split, and nothing was drawn.
++pub(super) fn show(app: &mut WordApp, ui: &mut Ui) -> bool {
++    if !app.chrome.split.on || app.session.view.read_mode {
++        return false;
++    }
++    // Out of the app while its views are drawn, so each draws as a page of its own.
++    let mut split = std::mem::take(&mut app.chrome.split);
++    let document = app.session.document_id();
++    let (_, mut other) = split.other.take().filter(|(shown, _)| *shown == document).unwrap_or_else(|| (document, second(app)));
++    let active = split.active;
++    let out = SplitViews::new(tl!("Split").to_string(), SplitLayout::TwoUpHorizontal, Bind::bound(&mut split.at))
++        .active(active)
++        .pane_press(PanePress::Interact)
++        .show_panes(ui, |ui, _, pane| {
++            // A key's command may close or change the document while the first view is drawn.
++            if app.session.document_id() != document {
++                return;
++            }
++            let waiting = pane.index != active;
++            if waiting {
++                swap(app, &mut other);
++            }
++            ui.push_id(("split-view", pane.index), |ui| super::show(app, ui));
++            if waiting {
++                swap(app, &mut other);
++            }
++        });
++    if let Some(pane) = out.output.activated.filter(|pane| *pane != active) {
++        swap(app, &mut other);
++        split.active = pane;
++        app.canvas.focus_page(ui.ctx());
++        ui.ctx().request_repaint();
++    }
++    // Split asked for again from inside a view (its shortcut): the window is one view again.
++    let again = std::mem::take(&mut app.chrome.split.on);
++    split.other = Some((document, other));
++    app.chrome.split = split;
++    if again {
++        toggle(app);
++        ui.ctx().request_repaint();
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::{Event, PointerButton, Pos2, pos2, vec2};
++    use serde_json::json;
++
++    use crate::WordApp;
++
++    type Rig = egui_kittest::Harness<'static, WordApp>;
++
++    fn rig() -> Rig {
++        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
++        let text = (1..200).map(|n| format!("Line number {n}")).collect::<Vec<_>>();
++        for line in text {
++            session.run("text.insert", &json!({ "text": line })).unwrap();
++            session.run("text.newParagraph", &json!({})).unwrap();
++        }
++        session.run("edit.goto", &json!({"page": 1})).unwrap();
++        let a = WordApp::new(session, crate::Services::default());
++        let mut h = crate::test_harness::builder().with_size(vec2(1300.0, 900.0)).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            a,
++        );
++        crate::test_harness::frames(&mut h, 20);
++        h
++    }
++
++    fn click(h: &mut Rig, at: Pos2) {
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(h, 2);
++        for pressed in [true, false] {
++            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(h, 1);
++        }
++        crate::test_harness::frames(h, 20);
++    }
++
++    #[test]
++    fn split_shows_the_document_twice_and_each_view_scrolls_and_types_on_its_own() {
++        let mut h = rig();
++        let whole = h.state().canvas.shown.rect;
++        h.state_mut().run("view.split", json!({})).unwrap();
++        crate::test_harness::frames(&mut h, 20);
++        assert!(h.state().chrome.split.is_on());
++        let upper = h.state().canvas.shown.rect;
++        let lower = h.state().chrome.split.other.as_ref().unwrap().1.shown.rect;
++        assert!(upper.height() < whole.height() * 0.6 && lower.top() >= upper.bottom() - 1.0, "{whole:?} is {upper:?} over {lower:?}");
++        assert!(!h.state().chrome.split.other.as_ref().unwrap().1.shown.pages.is_empty(), "both show pages");
++
++        // The wheel moves the view it is over and leaves the other.
++        let top = h.state().canvas.view.offset.1;
++        h.event(Event::PointerMoved(lower.center()));
++        crate::test_harness::frames(&mut h, 2);
++        h.event(Event::MouseWheel {
++            unit: egui::MouseWheelUnit::Point,
++            delta: vec2(0.0, -1500.0),
++            phase: egui::TouchPhase::Move,
++            source: egui::MouseWheelSource::Unknown,
++            modifiers: Default::default(),
++        });
++        crate::test_harness::frames(&mut h, 60);
++        assert_eq!(h.state().canvas.view.offset.1, top, "the upper view stays");
++        assert!(h.state().chrome.split.other.as_ref().unwrap().1.view.offset.1 > top + 500.0, "the lower one scrolled");
++
++        // A click in the lower view places the caret there and makes it the page typing goes to.
++        let before = h.state().session.sel.focus.clone();
++        click(&mut h, pos2(lower.center().x, lower.center().y));
++        assert_eq!(h.state().chrome.split.active, 1);
++        assert!(h.state().canvas.focused(&h.ctx), "the lower view has the keyboard");
++        let at = h.state().session.sel.focus.clone();
++        assert!(at != before && at.path.last() > 10, "the caret is where it was clicked: {at:?}");
++        h.event(Event::Text("Typed".into()));
++        crate::test_harness::frames(&mut h, 20);
++        assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed"));
++        let views = &h.state().chrome.split;
++        assert!(h.state().canvas.view.offset.1 > top + 500.0 && views.other.as_ref().unwrap().1.view.offset.1 == top, "neither view jumped");
++
++        h.state_mut().run("view.split", json!({})).unwrap();
++        crate::test_harness::frames(&mut h, 20);
++        assert!(!h.state().chrome.split.is_on());
++        assert_eq!(h.state().canvas.shown.rect.height(), whole.height(), "one view again");
++        assert!(h.state().canvas.view.offset.1 > top + 400.0, "the one that was in use");
++    }
++}
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index 0fb46b71034b497217566853bd5c28df2d6f50d5..d54d560e0bbafd0b5e2f2936fb429a0fd0e026df 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -32,6 +32,12 @@ pub(crate) struct ChromeOpen {
+     pub(crate) status_words: Option<(u64, u64, usize)>,
+     /// The collapsed ribbon's drop-down.
+     pub(crate) peek: crate::ribbon::peek::Peek,
++    /// The formatting Find by Formatting has picked, for Advanced Find to keep to as well.
++    pub(crate) find_format: serde_json::Value,
++    /// View › Split.
++    pub(crate) split: crate::canvas::split::Split,
++    /// How far a window that started maximized is with filling its screen.
++    pub(crate) refit: crate::app::refit::Refit,
+     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+@@ -513,7 +519,7 @@ impl WordApp {
+         self.ui.tab.hash(&mut h);
+         self.ui.nav_tab.hash(&mut h);
+         std::mem::discriminant(&self.ui.theme).hash(&mut h);
+-        (self.ui.ribbon_collapsed, self.chrome.peek.is_open()).hash(&mut h);
++        (self.ui.ribbon_collapsed, self.chrome.peek.is_open(), self.chrome.split.is_on(), self.ui.show_share).hash(&mut h);
+         self.ui.quick_access_toolbar.hash(&mut h);
+         self.ui.language.hash(&mut h);
+         self.ui.recent_colors.hash(&mut h);
+diff --git a/crates/ui-egui/src/chrome/title_bar.rs b/crates/ui-egui/src/chrome/title_bar.rs
+index 34636adb3287979a53732d0b1798fcd65ff726a0..8cb0227156349f263d95a14aab13b68d931b11d0 100644
+--- a/crates/ui-egui/src/chrome/title_bar.rs
++++ b/crates/ui-egui/src/chrome/title_bar.rs
+@@ -143,6 +143,12 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+     inspect::record(ui, crate::keytips::qat_region(), |ui| {
+         for id in &ids {
+             let enabled = qat_enabled(&ctx, app, id);
++            if let Some(response) = crate::ribbon::rich::on_toolbar(ui, app, id) {
++                rects.push(response.rect);
++                let request = RibbonMenuRequest::new(Some(CommandRef::new(id.as_str())), response.rect.left_bottom());
++                crate::ribbon::rich::context_menu(ui, app, &response, &request);
++                continue;
++            }
+             // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
+             let mut button =
+                 IconButton::command(crate::icons::for_command(id), CommandRef::new(id.as_str())).glyphs(GlyphRole::Tool).enabled(enabled);
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 300deb27a2f73177badf9e59c30d1a7b4e3ac96a..78013112904fa65167045f743aa0b1b8a739ab7e 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -13,6 +13,7 @@ pub(crate) mod chrome;
+ mod customize_keyboard;
+ mod enclose;
+ mod find;
++mod find_format;
+ mod find_replace;
+ mod font;
+ mod forms;
+@@ -93,6 +94,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
+         // Search opens in the title bar's box when the window shows it; its module decides.
+         "commands" => search_commands::open(app, name, params, parent),
+         "find" | "replace" | "goto" => find_replace::open(app, name, params, parent),
++        "findFormat" => Some(find_format::open(app, parent)),
+         "password" | "encryptPassword" | "discardRecovery" | "reclaimBackups" => prompts::open(app, name, params, parent),
+         "designSetDefault" | "resetDefaults" => set_default::open(app, name, params, parent),
+         "newStyle" | "modifyStyle" => style_forms::open(app, name, params, parent),
+diff --git a/crates/ui-egui/src/dialogs/dialogs_ribbon.rs b/crates/ui-egui/src/dialogs/dialogs_ribbon.rs
+index e1adc1ef24c444172e364a6678a053bab7bfc633..8a9c060c46da9bb008509498ebb7369d3c943a59 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_ribbon.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_ribbon.rs
+@@ -537,6 +537,9 @@ fn change(app: &mut WordApp, message: &mut String, params: Value) -> Option<Valu
+ }
+ 
+ fn label_of(app: &WordApp, id: &str) -> String {
++    if let Some((tab, key)) = wordcraft_engine::ribbon::built_in_group(id) {
++        return format!("{} › {}", tl!(tab), key.rsplit('.').next().unwrap_or(key));
++    }
+     app.session.registry.get(id).map_or_else(|| id.to_string(), |s| tl!(s.label).to_string())
+ }
+ 
+diff --git a/crates/ui-egui/src/dialogs/find_format.rs b/crates/ui-egui/src/dialogs/find_format.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..68c46cb754c10523797986ea58a2f2ba01fab329
+--- /dev/null
++++ b/crates/ui-egui/src/dialogs/find_format.rs
+@@ -0,0 +1,218 @@
++//! Find by Formatting: Word's Format button of Advanced Find as a dialog. The styles, fonts and sizes to choose from are
++//! the ones the document's text has; with no text to find, the formatting alone is found.
++
++use craft::behavior::ColumnWidth;
++use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
++use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
++use craft::ui::display::Text;
++use craft::ui::layout_components::Grid;
++use craft::ui::pickers::Select;
++use craft::ui::runtime::env::Label;
++use craft::ui::sections::{DialogRole, FooterButton};
++use egui::{Context, Ui};
++use serde_json::{Value, json};
++use wordcraft_engine::cmd::find_format::{Used, used};
++
++use super::dialogs_insert::text_field;
++use super::host::{DialogHooks, Settle, open_with};
++use crate::WordApp;
++
++const KEY: &str = "findFormat";
++
++/// The pick of each list, 0 for Any.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++struct Picks {
++    style: usize,
++    font: usize,
++    size: usize,
++    bold: usize,
++    italic: usize,
++    underline: usize,
++    align: usize,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Ask {
++    Next,
++    Highlight(bool),
++}
++
++pub(crate) struct FindFormatDialog {
++    text: String,
++    used: Used,
++    picks: Picks,
++    message: String,
++    ask: Option<Ask>,
++}
++
++const ALIGN: [(&str, &str); 4] = [("left", "Left"), ("center", "Centered"), ("right", "Right"), ("justify", "Justified")];
++
++fn word(s: &str) -> Label {
++    Label::from(tl!(s).to_string())
++}
++
++pub(super) fn open(app: &mut WordApp, parent: Option<DialogId>) -> DialogId {
++    let id = dialog_id(KEY);
++    if app.dialog_host.get_by_id::<FindFormatDialog>(id).is_some() {
++        return id;
++    }
++    let text = if app.session.sel.is_collapsed() { app.session.find.query.clone() } else { String::new() };
++    let dialog = FindFormatDialog { text, used: used(&app.session), picks: Picks::default(), message: String::new(), ask: None };
++    open_with(app, parent, dialog, DialogHooks { prepare: None, settle })
++}
++
++impl FindFormatDialog {
++    /// The `format` parameter for the picks; null when every list says Any.
++    fn format(&self) -> Value {
++        let p = &self.picks;
++        let mut out = serde_json::Map::new();
++        let at = |n: usize| n.checked_sub(1);
++        if let Some((id, _)) = at(p.style).and_then(|n| self.used.styles.get(n)) {
++            out.insert("style".into(), json!(id));
++        }
++        if let Some(font) = at(p.font).and_then(|n| self.used.fonts.get(n)) {
++            out.insert("font".into(), json!(font));
++        }
++        if let Some(size) = at(p.size).and_then(|n| self.used.sizes.get(n)) {
++            out.insert("size".into(), json!(size));
++        }
++        for (key, pick) in [("bold", p.bold), ("italic", p.italic), ("underline", p.underline)] {
++            if pick > 0 {
++                out.insert(key.into(), json!(pick == 1));
++            }
++        }
++        if let Some((name, _)) = at(p.align).and_then(|n| ALIGN.get(n)) {
++            out.insert("align".into(), json!(name));
++        }
++        if out.is_empty() { Value::Null } else { Value::Object(out) }
++    }
++}
++
++impl StackDialog for FindFormatDialog {
++    type Result = ();
++
++    fn id(&self) -> DialogId {
++        dialog_id(KEY)
++    }
++
++    fn key(&self) -> Option<&str> {
++        Some(KEY)
++    }
++
++    fn modeless(&self) -> bool {
++        true
++    }
++
++    fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<()>> {
++        let ready = !self.text.is_empty() || !self.format().is_null();
++        let button = |label: &str, role| FooterButton::new(word(label), role).stays_open(true).enabled(ready);
++        let shown = Dialog::new(word("Find by Formatting"))
++            .modeless()
++            .buttons([
++                button("Find Next", DialogRole::Accept),
++                button("Highlight All", DialogRole::Other),
++                button("Clear Highlighting", DialogRole::Other),
++                FooterButton::new(word("Close"), DialogRole::Cancel),
++            ])
++            .show(ui, |ui, _| {
++                text_field(ui, "find-format-text", &word("Find what (leave empty to find the formatting alone):"), &mut self.text);
++                let rows = |names: Vec<String>| -> Vec<Label> { std::iter::once(word("Any")).chain(names.into_iter().map(Label::from)).collect() };
++                let flags = || vec![word("Any"), word("Yes"), word("No")];
++                let sizes: Vec<String> = self.used.sizes.iter().map(|z| z.to_string()).collect();
++                let aligns: Vec<String> = ALIGN.iter().map(|(_, label)| tl!(label).to_string()).collect();
++                let p = &mut self.picks;
++                Grid::new(&[ColumnWidth::Content; 2]).show(ui, |ui, _| {
++                    for (label, rows, pick) in [
++                        ("Style:", rows(self.used.styles.iter().map(|s| s.1.clone()).collect()), &mut p.style),
++                        ("Font:", rows(self.used.fonts.clone()), &mut p.font),
++                        ("Size:", rows(sizes.clone()), &mut p.size),
++                        ("Bold:", flags(), &mut p.bold),
++                        ("Italic:", flags(), &mut p.italic),
++                        ("Underline:", flags(), &mut p.underline),
++                        ("Paragraph alignment:", rows(aligns.clone()), &mut p.align),
++                    ] {
++                        let label = word(label);
++                        Text::new(label.clone()).show(ui);
++                        let entries: Vec<Entry<usize>> = rows.into_iter().enumerate().map(|(at, row)| Entry::new(at, row)).collect();
++                        Select::new(label, Bind::bound(pick), &entries).show(ui);
++                    }
++                });
++                if !self.message.is_empty() {
++                    Text::new(Label::from(self.message.clone())).show(ui);
++                }
++            });
++        let picked = shown.output.picked;
++        self.ask = match picked {
++            Some(0) => Some(Ask::Next),
++            Some(1) => Some(Ask::Highlight(true)),
++            Some(2) => Some(Ask::Highlight(false)),
++            _ => None,
++        };
++        (picked == Some(3) || shown.output.closed.is_some()).then_some(DialogResult::Ok(()))
++    }
++}
++
++fn settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
++    let Some(d) = app.dialog_host.get_mut_by_id::<FindFormatDialog>(id) else {
++        let _ = app.dialog_host.take_by_id::<FindFormatDialog>(id);
++        return Settle::Done;
++    };
++    let (text, format, ask) = (d.text.clone(), d.format(), d.ask.take());
++    app.chrome.find_format = format.clone();
++    let Some(ask) = ask else { return Settle::Keep };
++    let message = match ask {
++        Ask::Next => match app.run("edit.findNext", json!({"text": text, "format": format})) {
++            Ok(r) => format!("Match {} of {}", r["index"].as_u64().unwrap_or(0) + 1, r["count"]),
++            Err(e) => e,
++        },
++        Ask::Highlight(on) => match app.run("edit.advancedFind", json!({"text": text, "format": format, "highlight": on})) {
++            Ok(r) if on => crate::i18n::fmt(tl!("{count} items highlighted"), &[("count", &r["count"].to_string())]),
++            Ok(_) => String::new(),
++            Err(e) => e,
++        },
++    };
++    if let Some(d) = app.dialog_host.get_mut_by_id::<FindFormatDialog>(id) {
++        d.message = message;
++    }
++    Settle::Keep
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::accesskit::Role;
++    use egui_kittest::kittest::Queryable as _;
++    use serde_json::json;
++
++    use super::{FindFormatDialog, dialog_id};
++    use crate::WordApp;
++
++    #[test]
++    fn it_finds_a_style_with_no_text_and_lists_what_the_document_uses() {
++        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
++        for (n, line) in ["Plain words", "A title", "More words"].into_iter().enumerate() {
++            if n > 0 {
++                s.run("text.newParagraph", &json!({})).unwrap();
++            }
++            s.run("text.insert", &json!({ "text": line })).unwrap();
++        }
++        s.run("edit.find", &json!({"text": "A title"})).unwrap();
++        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
++        s.run("edit.goto", &json!({"page": 1})).unwrap();
++        let mut h = super::super::host::testing::harness(WordApp::new(s, crate::Services::default()));
++        crate::test_harness::frames(&mut h, 6);
++        h.state_mut().run("ui.dialog", json!({"name": "findFormat"})).unwrap();
++        crate::test_harness::frames(&mut h, 6);
++        let id = dialog_id(super::KEY);
++        {
++            let d = h.state_mut().dialog_host.get_mut_by_id::<FindFormatDialog>(id).unwrap();
++            assert_eq!(d.used.styles.len(), 2, "{:?}", d.used);
++            d.text.clear();
++            d.picks.style = 1 + d.used.styles.iter().position(|s| s.0 == "Heading1").unwrap();
++        }
++        crate::test_harness::frames(&mut h, 4);
++        h.get_by_role_and_label(Role::Button, "Find Next").click();
++        crate::test_harness::frames(&mut h, 6);
++        assert_eq!(h.state().session.selected_text(), "A title");
++        assert!(h.query_by_label("Match 1 of 1").is_some());
++    }
++}
+diff --git a/crates/ui-egui/src/dialogs/find_replace.rs b/crates/ui-egui/src/dialogs/find_replace.rs
+index 57600c0524028c382ac803c97271989e87214733..d0f3904396f01afefcf15387cca0dab80660d78b 100644
+--- a/crates/ui-egui/src/dialogs/find_replace.rs
++++ b/crates/ui-egui/src/dialogs/find_replace.rs
+@@ -2,7 +2,7 @@
+ //! module runs them as commands and reports back in its message line.
+ 
+ use craft::text::find::FindOptions;
+-use craft::text::ui::find::{FindReplaceDialog, FindRequest, FindTab, GoToKind};
++use craft::text::ui::find::{FindCheck, FindReplaceDialog, FindRequest, FindTab, GoToKind};
+ use craft::ui::dialog::{DialogId, dialog_id};
+ use serde_json::{Value, json};
+ 
+@@ -12,6 +12,8 @@ use crate::WordApp;
+ 
+ /// The key the dialog is known by.
+ const KEY: &str = "find";
++/// The check that keeps the search to the formatting picked in Find by Formatting.
++const FORMATTING: &str = "formatting";
+ 
+ /// Opens the named tab (`find`, `replace`, `goto`); an open dialog switches tab and query and keeps
+ /// everything else the user typed.
+@@ -61,7 +63,11 @@ fn build(app: &WordApp, tab: FindTab, query: String) -> FindReplaceDialog {
+         regex: s.find.regex,
+         ..FindOptions::default()
+     };
+-    FindReplaceDialog::new(query, tab).word(true).options(options).highlighted(s.find.highlight).go_to_kinds(kinds(app))
++    FindReplaceDialog::new(query, tab).word(true).options(options).highlighted(s.find.highlight).go_to_kinds(kinds(app)).checks(vec![FindCheck::new(
++        FORMATTING,
++        tl!("Only with formatting (font, size, style)…").to_string(),
++        false,
++    )])
+ }
+ 
+ /// Keeps the bookmark names current while the dialog is open.
+@@ -73,7 +79,13 @@ fn prepare(app: &mut WordApp, id: DialogId) {
+     }
+ }
+ 
+-fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
++fn settle(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
++    let formatting = app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id).is_some_and(|d| d.inner_mut().checked(FORMATTING) == Some(true));
++    // Ticked, the check opens the dialog the formatting is picked in, once.
++    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(egui::Id::unique("find.formatting")), formatting));
++    if formatting && !was {
++        let _ = super::find_format::open(app, None);
++    }
+     let request = match app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id) {
+         Some(d) => d.inner_mut().take_request(),
+         None => {
+@@ -82,7 +94,8 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+         }
+     };
+     if let Some(request) = request {
+-        let message = run_request(app, request);
++        let format = if formatting { app.chrome.find_format.clone() } else { Value::Null };
++        let message = run_request(app, request, &format);
+         if let Some(d) = app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id) {
+             d.inner_mut().set_message(message);
+         }
+@@ -90,7 +103,7 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+     Settle::Keep
+ }
+ 
+-fn params(query: &str, with: &str, o: &FindOptions) -> Value {
++fn params(query: &str, with: &str, o: &FindOptions, format: &Value) -> Value {
+     json!({
+         "text": query,
+         "with": with,
+@@ -102,29 +115,30 @@ fn params(query: &str, with: &str, o: &FindOptions) -> Value {
+         "matchSuffix": o.suffix,
+         "ignorePunct": o.ignore_punctuation,
+         "ignoreSpace": o.ignore_space,
++        "format": format,
+     })
+ }
+ 
+ /// Runs a request; the line the dialog shows afterwards (empty clears it).
+-fn run_request(app: &mut WordApp, request: FindRequest) -> String {
++fn run_request(app: &mut WordApp, request: FindRequest, format: &Value) -> String {
+     match request {
+         FindRequest::FindNext { query, options, .. } => {
+             // One step per request: `edit.find` would select a match itself, and the step after it skip one.
+-            match app.run("edit.findNext", params(&query, "", &options)) {
++            match app.run("edit.findNext", params(&query, "", &options, format)) {
+                 Ok(r) => format!("Match {} of {}", r["index"].as_u64().unwrap_or(0) + 1, r["count"]),
+                 Err(e) => e,
+             }
+         }
+-        FindRequest::Replace { query, with, options, .. } => match app.run("edit.replace", params(&query, &with, &options)) {
++        FindRequest::Replace { query, with, options, .. } => match app.run("edit.replace", params(&query, &with, &options, format)) {
+             Ok(_) => String::new(),
+             Err(e) => e,
+         },
+-        FindRequest::ReplaceAll { query, with, options, .. } => match app.run("edit.replaceAll", params(&query, &with, &options)) {
++        FindRequest::ReplaceAll { query, with, options, .. } => match app.run("edit.replaceAll", params(&query, &with, &options, format)) {
+             Ok(r) => format!("All done. We made {} replacements.", r["replaced"]),
+             Err(e) => e,
+         },
+         FindRequest::Highlight { query, options, on, .. } => {
+-            let mut p = params(&query, "", &options);
++            let mut p = params(&query, "", &options, format);
+             p["highlight"] = json!(on);
+             match app.run("edit.advancedFind", p) {
+                 Ok(r) if on => crate::i18n::fmt(tl!("{count} items highlighted"), &[("count", &r["count"].to_string())]),
+diff --git a/crates/ui-egui/src/equation_tab.rs b/crates/ui-egui/src/equation_tab.rs
+index 4930df90dcc9d675e31fc805113a8efd938bcbe6..2861e8a1004fc57221d7f18590b7306984b6e76b 100644
+--- a/crates/ui-egui/src/equation_tab.rs
++++ b/crates/ui-egui/src/equation_tab.rs
+@@ -4,9 +4,10 @@
+ //! limits and logs, operators, matrices). Tiles and button pictures are rendered by the math
+ //! engine itself.
+ 
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection};
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, GalleryMore, RibbonGroup, RibbonRow};
++use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, GalleryMore};
+ use craft::ui::buttons::{Arrangement, Button, SplitButton, SplitMenu, ToggleButton};
+ use craft::ui::contract::{
+     ActivateOn, Bind, BodyCx, CollectionEvent, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index 9b0314c8f234770af4ae9263781692b7645b8c8b..b910670e8f3f70dfaad38c4689415f914168b8ca 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -255,6 +255,7 @@ impl<'a> OptionsModel<'a> {
+                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
+                 ("general.darkPage", Bool(view.dark_mode)),
+                 ("general.showCommunity", Bool(ui.show_discord)),
++                ("general.showShare", Bool(ui.show_share)),
+                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
+                 ("general.startScreen", Bool(ui.start_screen)),
+                 ("general.initials", Text(String::new())),
+@@ -355,6 +356,7 @@ impl PreferencesModel for OptionsModel<'_> {
+                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
+                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
+                         b("general.showCommunity", tl!("Show the community button in the title bar"), app.ui.show_discord),
++                        b("general.showShare", tl!("Show the Share button beside the ribbon tabs"), app.ui.show_share),
+                         b(
+                             "general.fontDownloadNotice",
+                             tl!("Tell me when a document's missing fonts can be downloaded"),
+@@ -668,6 +670,7 @@ impl PreferencesModel for OptionsModel<'_> {
+             ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
+             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
+             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
++            ("general.showShare", Bool(v)) => self.app.ui.show_share = v,
+             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
+             ("general.darkPage", Bool(v)) => self.run("view.darkMode", json!({"value": v})),
+             ("general.startScreen", Bool(v)) => self.run("ui.startScreen", json!({"value": v})),
+diff --git a/crates/ui-egui/src/panes/nav.rs b/crates/ui-egui/src/panes/nav.rs
+index 23baa5a5b87f5ac737b350b50b0552b4972619bc..975e7886b185154c123d1f4363dc68cac9c0d2b8 100644
+--- a/crates/ui-egui/src/panes/nav.rs
++++ b/crates/ui-egui/src/panes/nav.rs
+@@ -77,7 +77,8 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         app.nav_query = q.clone();
+         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
+         if !q.is_empty() {
+-            let _ = app.session.run("edit.find", &json!({"text": q}));
++            // The box has nothing to show a formatting Advanced Find was limited to, so it searches without it.
++            let _ = app.session.run("edit.find", &json!({"text": q, "format": null}));
+             app.nav_results_gen = Some(app.session.find.results_gen);
+         } else {
+             app.session.find.clear_results();
+diff --git a/crates/ui-egui/src/panes/nav_find.rs b/crates/ui-egui/src/panes/nav_find.rs
+index 8ecec708c54495753d397cd23493c53fb26a7575..c94a0e8796efe00d2ad0cdb16aaf96704d3cbedf 100644
+--- a/crates/ui-egui/src/panes/nav_find.rs
++++ b/crates/ui-egui/src/panes/nav_find.rs
+@@ -38,7 +38,8 @@ pub(super) fn arrow(app: &mut WordApp, ui: &mut Ui) -> bool {
+         if MenuItem::new(tl!("Search Options…").to_owned()).show(ui).response.clicked() {
+             open = true;
+         }
+-        for (label, name) in [("Advanced Search…", "find"), ("Replace…", "replace"), ("Go To…", "goto")] {
++        for (label, name) in [("Advanced Search…", "find"), ("Find by Formatting…", "findFormat"), ("Replace…", "replace"), ("Go To…", "goto")]
++        {
+             if MenuItem::new(tl!(label).to_owned()).show(ui).response.clicked() {
+                 dialog = Some(name);
+             }
+diff --git a/crates/ui-egui/src/prefs.rs b/crates/ui-egui/src/prefs.rs
+index 9452625e8491d4d575b0a024558d84b16444ec83..b9156fd60084b154aafaf0a3b2f007728772caf8 100644
+--- a/crates/ui-egui/src/prefs.rs
++++ b/crates/ui-egui/src/prefs.rs
+@@ -97,6 +97,8 @@ pub struct Prefs {
+     #[serde(skip)]
+     pub nav_collapsed: std::collections::HashSet<wordcraft_doc::Path>,
+     pub show_discord: bool,
++    /// The Share button at the end of the ribbon's tabs.
++    pub show_share: bool,
+     /// User name (File › Options) for comments and tracked changes. `None` (no saved name) keeps
+     /// the default; a saved empty name stays empty (#4368).
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -230,6 +232,7 @@ impl Default for Prefs {
+             pane_order: Vec::new(),
+             nav_collapsed: Default::default(),
+             show_discord: true,
++            show_share: true,
+             author: None,
+             language: i18n::AUTO.into(),
+             editing: wordcraft_engine::Prefs::default(),
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index 78c1213daff41bc867ec3f67938fc4546a3f850b..40b7de65e42605997ed4f586d1c15c625fccfc77 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -3,7 +3,7 @@
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+ use craft::menu::ribbon::RibbonLook;
+-use craft::menu::{Ribbon, RibbonOutput, RibbonRow, RibbonTab};
++use craft::menu::{Ribbon, RibbonOutput, RibbonTab};
+ use craft::theme::Variant;
+ use craft::ui::contract::{Bind, Entry};
+ use craft::ui::primitives::IconSpec;
+@@ -15,6 +15,7 @@ use serde_json::json;
+ use crate::WordApp;
+ 
+ mod arrange;
++pub mod change;
+ mod charts;
+ pub(crate) mod common;
+ mod context_menu;
+@@ -30,6 +31,7 @@ pub(crate) mod peek;
+ mod picture;
+ mod references;
+ mod review;
++pub(crate) mod rich;
+ mod shape;
+ mod table;
+ mod tabs;
+@@ -38,6 +40,7 @@ mod view;
+ 
+ pub(crate) use arrange::wrap_text_items;
+ use charts::{chart_design, smart_art_design};
++use common::RibbonRow;
+ use common::custom_groups;
+ pub(crate) use common::weight_menu;
+ pub(crate) use context_menu::command_menu;
+@@ -175,20 +178,25 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     let qat_shown = app.ui.quick_access_toolbar;
+     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
+     let mut collapsed = app.ui.ribbon_collapsed;
++    let was_collapsed = collapsed;
+     let context_open = std::cell::Cell::new(false);
+     let marked = peek::marked_tab(app);
+     let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(marked.clone()))
+-        .trailing(&ends)
++        .trailing(if app.ui.show_share { &ends } else { &ends[..2] })
+         .minimised(Bind::bound(&mut collapsed))
+         .context_menu(&mut |ui, request, _| {
+             context_open.set(true);
+-            context_menu::rows(ui, request, &qat, qat_shown);
++            context_menu::rows(ui, request, &qat, qat_shown, was_collapsed);
+         })
+         // Large icons 36 points square and every other icon 17 (`RIBBON_LOOK`), and the dialog
+         // launcher as a small corner arrow, as the old ribbon drew it.
+         .look(RIBBON_LOOK)
+         .launcher_icon(IconId::new("launcher"))
+         .show(ui, |row, key| {
++            let mut add = |group: craft::menu::RibbonGroup<'_>, body: &mut dyn FnMut(&mut Ui)| {
++                row.group(group, |ui| body(ui));
++            };
++            let row = &mut RibbonRow::over(&mut add);
+             let entry = user_tabs.iter().find(|e| e.name == *key);
+             match entry {
+                 // Every tab hidden: nothing to show.
+diff --git a/crates/ui-egui/src/ribbon/arrange.rs b/crates/ui-egui/src/ribbon/arrange.rs
+index be02f5194cede67ffbf46a1cae57d02d628849e4..ca6c7e34e94e03353af236f4d56f36adce35ee79 100644
+--- a/crates/ui-egui/src/ribbon/arrange.rs
++++ b/crates/ui-egui/src/ribbon/arrange.rs
+@@ -5,7 +5,7 @@ use craft::ui::display::Divider;
+ use craft::ui::menu::{Menu, MenuItem};
+ use craft::ui::runtime::commands::CommandRef;
+ use craft::ui::runtime::env::UnitKind;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ 
+ use super::common::menu_button;
+ use super::{Ui, WordApp, json};
+@@ -96,7 +96,12 @@ pub(super) fn rotate_menu(ui: &mut Ui) {
+ pub(super) fn rotation_field(ui: &mut Ui, app: &mut WordApp) {
+     let mut deg: Option<f64> =
+         wordcraft_engine::cmd::objects::selected_or_text_box(&app.session).and_then(|(_, o)| o.frame().map(|(_, _, f)| f64::from(f.spin().deg)));
+-    let out = NumberField::new(tl!("Rotation"), Bind::bound(&mut deg)).unit_kind(UnitKind::Degrees).range(-360.0..=360.0).commit_decimals(1).show(ui);
++    let out = NumberField::new(tl!("Rotation"), Bind::bound(&mut deg))
++        .step_arrows(StepArrows::Trailing)
++        .unit_kind(UnitKind::Degrees)
++        .range(-360.0..=360.0)
++        .commit_decimals(1)
++        .show(ui);
+     apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+         if let Some(degrees) = v {
+             let _ = app.run("arrange.rotation", json!({"degrees": degrees}));
+diff --git a/crates/ui-egui/src/ribbon/change.rs b/crates/ui-egui/src/ribbon/change.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd0a643ea199ad4e87c3e6cbdc60512b8b0f2d2e
+--- /dev/null
++++ b/crates/ui-egui/src/ribbon/change.rs
+@@ -0,0 +1,80 @@
++//! A ribbon handed over by the patcher: a file in the settings folder, taken once when WordCraft starts. The ribbon it
++//! replaces is written beside it first, in the same form, so it can be put back.
++
++use std::path::Path;
++
++use serde_json::{Value, json};
++use wordcraft_engine::RibbonLayout;
++
++use crate::WordApp;
++
++const CHANGE: &str = "ribbon-change.json";
++/// More than any layout holds.
++const LIMIT: u64 = 1 << 20;
++
++/// Takes the change waiting in `dir`, if there is one: `{"layout": {"tabs": […], "qat": […]}}`, or `{"layout": null}`
++/// for WordCraft's own ribbon and toolbar.
++pub fn take_change(app: &mut WordApp, dir: &Path) {
++    let file = dir.join(CHANGE);
++    if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
++        return;
++    }
++    let text = std::fs::read_to_string(&file).unwrap_or_default();
++    let change = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'));
++    let Some(layout) = change.ok().and_then(|v| v.get("layout").cloned()).filter(|l| l.is_null() || l.is_object()) else {
++        log::warn!("ribbon: {CHANGE} holds no layout");
++        let _ = std::fs::rename(&file, dir.join("ribbon-change.bad.json"));
++        return;
++    };
++    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
++    let old = serde_json::to_string_pretty(&json!({"layout": app.session.ribbon})).unwrap_or_default();
++    if let Err(e) = std::fs::write(dir.join(format!("ribbon-backup-{when}.json")), old) {
++        log::warn!("ribbon: not changed, the old one could not be kept: {e}");
++        return;
++    }
++    // Taken before it is used, so that it never comes back at the next start.
++    if let Err(e) = std::fs::remove_file(&file) {
++        log::warn!("ribbon: not changed, {CHANGE} could not be removed: {e}");
++        return;
++    }
++    let mut ribbon = if layout.is_null() { RibbonLayout::default() } else { RibbonLayout::from_value(&layout) };
++    ribbon.retain_known(&app.session.registry.clone());
++    app.session.ribbon = ribbon;
++    log::info!("ribbon: took the layout from {CHANGE}");
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::json;
++
++    use crate::WordApp;
++
++    #[test]
++    fn a_waiting_layout_is_taken_once_and_the_old_ribbon_is_kept() {
++        let dir = std::env::temp_dir().join(format!("wordcraft-ribbon-change-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
++        a.run("tools.customizeRibbon", json!({"qatAdd": "format.bold"})).unwrap();
++        let change = json!({"layout": {
++            "tabs": [
++                {"name": "Page", "custom": true, "groups": [{"name": "Arrange", "commands": ["group:Layout/layout.arrange", "no.such"]}]},
++                {"name": "Home", "hidden": true},
++            ],
++            "qat": ["file.save", "layout.break"],
++        }});
++        std::fs::write(dir.join(super::CHANGE), format!("\u{feff}{change}")).unwrap();
++        super::take_change(&mut a, &dir);
++        let tabs = a.session.ribbon.tabs().into_owned();
++        assert_eq!((tabs[0].name.as_str(), tabs[0].groups[0].commands.len()), ("Page", 1), "{tabs:?}");
++        assert!(tabs.iter().any(|t| t.name == "Home" && t.hidden));
++        assert_eq!(a.session.ribbon.qat(), ["file.save", "layout.break"]);
++        assert!(!dir.join(super::CHANGE).exists());
++        let names = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
++        assert_eq!(names().len(), 1);
++        assert!(std::fs::read_to_string(&names()[0]).unwrap().contains("format.bold"), "the old toolbar is in the backup");
++        std::fs::write(dir.join(super::CHANGE), "nonsense").unwrap();
++        super::take_change(&mut a, &dir);
++        assert_eq!(a.session.ribbon.qat(), ["file.save", "layout.break"], "a broken file changes nothing");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/ui-egui/src/ribbon/charts.rs b/crates/ui-egui/src/ribbon/charts.rs
+index abea39bb1710be52aadb7e3a34fbba73e74f39ba..382737e6c6fff6943f7f30966f97e5b03ed47fba 100644
+--- a/crates/ui-egui/src/ribbon/charts.rs
++++ b/crates/ui-egui/src/ribbon/charts.rs
+@@ -1,6 +1,7 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, RibbonGroup, RibbonRow};
++use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem};
+ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::Stack;
+diff --git a/crates/ui-egui/src/ribbon/common.rs b/crates/ui-egui/src/ribbon/common.rs
+index d14f994e57ce7ae016b30200df5aab71c4133f6b..1b70624cb8cfbd9d34cca43bbcd8b2b1b077802c 100644
+--- a/crates/ui-egui/src/ribbon/common.rs
++++ b/crates/ui-egui/src/ribbon/common.rs
+@@ -1,7 +1,6 @@
+ use std::ops::RangeInclusive;
+ 
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button};
+ use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
+ use craft::ui::controls::disclosure::DisclosureGlyph;
+@@ -13,7 +12,7 @@ use craft::ui::list::ThumbAspect;
+ use craft::ui::menu::{Menu, MenuItem, MenuOutput};
+ use craft::ui::primitives::{FacePaint, IconSpec};
+ use craft::ui::runtime::env::Label;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ 
+ use serde_json::Value;
+ 
+@@ -21,6 +20,51 @@ use super::{Ui, WordApp, json};
+ use crate::icons;
+ use crate::undo_marks::apply_edits;
+ 
++/// A ribbon group, as the framework's, that keeps its key: a custom tab can hold one group of a built-in tab
++/// ([`custom_groups`]), which is found by it.
++pub(crate) struct RibbonGroup<'a> {
++    key: String,
++    group: craft::menu::RibbonGroup<'a>,
++}
++
++impl<'a> RibbonGroup<'a> {
++    pub(crate) fn new(key: impl AsRef<str>, title: impl Into<Label>, icon: IconSpec<'a>) -> Self {
++        RibbonGroup { key: key.as_ref().to_string(), group: craft::menu::RibbonGroup::new(key.as_ref(), title, icon) }
++    }
++
++    pub(crate) fn launcher(mut self, command: impl Into<CommandRef>) -> Self {
++        self.group = self.group.launcher(command);
++        self
++    }
++}
++
++/// Adds a group to the framework's row.
++type AddGroup<'a> = &'a mut dyn FnMut(craft::menu::RibbonGroup<'_>, &mut dyn FnMut(&mut Ui));
++
++/// The ribbon's row, or the part of it that shows one group of a tab.
++pub struct RibbonRow<'a> {
++    add: AddGroup<'a>,
++    only: Option<&'a str>,
++}
++
++impl<'a> RibbonRow<'a> {
++    pub(crate) fn over(add: AddGroup<'a>) -> Self {
++        RibbonRow { add, only: None }
++    }
++
++    /// The same row, taking only the group `key` of what is added.
++    fn only<'b>(&'b mut self, key: &'b str) -> RibbonRow<'b> {
++        RibbonRow { add: &mut *self.add, only: Some(key) }
++    }
++
++    pub(crate) fn group(&mut self, group: RibbonGroup<'_>, mut add: impl FnMut(&mut Ui)) -> &mut Self {
++        if self.only.is_none_or(|key| key == group.key) {
++            (self.add)(group.group, &mut add);
++        }
++        self
++    }
++}
++
+ /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
+ pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
+ 
+@@ -127,22 +171,30 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
+ /// buttons in columns of three. Each shows the command's own icon and label.
+ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: &[wordcraft_engine::ribbon::CustomGroup]) {
+     for g in groups {
++        for (tab, key) in g.commands.iter().filter_map(|id| wordcraft_engine::ribbon::built_in_group(id)) {
++            super::tab_body(&mut row.only(key), app, tab);
++        }
+         let ids: Vec<&'static str> = g.commands.iter().filter_map(|id| app.session.registry.get(id).map(|s| s.id)).collect();
+         let Some(first) = ids.first() else { continue };
+         let group = RibbonGroup::new(&g.name, g.name.clone(), icons::for_command(first));
+         row.group(group, |ui| {
+             if ids.len() <= 3 {
+-                Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+-                    for id in &ids {
+-                        Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).arrangement(Arrangement::Stacked).show(ui);
++                // Side by side, as the large buttons of the built-in groups: one over another they stretched the ribbon.
++                for id in &ids {
++                    if super::rich::on_ribbon(ui, app, id, true) {
++                        continue;
+                     }
+-                });
++                    Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).arrangement(Arrangement::Stacked).show(ui);
++                }
+                 return;
+             }
+             Row::new().show(ui, |ui, _| {
+                 for column in ids.chunks(3) {
+                     Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                         for id in column {
++                            if super::rich::on_ribbon(ui, app, id, false) {
++                                continue;
++                            }
+                             Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).show(ui);
+                         }
+                     });
+@@ -152,6 +204,15 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups:
+     }
+ }
+ 
++/// How far an arrow of a measurement box moves it: a tenth of a centimetre or an inch, else one unit, as in Word.
++pub(super) fn length_step(app: &WordApp) -> f64 {
++    use wordcraft_geom::Unit;
++    match app.session.units() {
++        Unit::Centimeters | Unit::Inches => 0.1,
++        _ => 1.0,
++    }
++}
++
+ /// A W or H field of Picture, Shape, Chart or SmartArt Format › Size, `pt` shown in the interface unit.
+ /// A size typed in any unit applies once typed, never per keystroke; a drag is one undo step and
+ /// Esc cancels. A value outside `range` (points) is shown and writes nothing. `lock_aspect` false
+@@ -167,6 +228,8 @@ pub(super) fn size_field(ui: &mut Ui, app: &mut WordApp, label: &str, key: &str,
+     // The label shows beside the field, as the old ribbon drew `H: 252 pt`; the Field makes it the control's one accessible name.
+     Field::new(tl!(label).to_string()).id_salt(("size_field_label", key)).sizing(Sizing::Content).show(ui, |ui, _| {
+         let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), lengths)
++            .step_arrows(StepArrows::Trailing)
++            .step(length_step(app))
+             .range(f64::from(*range.start())..=f64::from(*range.end()))
+             .tooltip(TooltipSpec::new(hint.to_string()))
+             .id_salt(("size_field", key));
+diff --git a/crates/ui-egui/src/ribbon/context_menu.rs b/crates/ui-egui/src/ribbon/context_menu.rs
+index 2dc5a28bfea4e94278a7cdb8a7172d3c3089add0..08800fb9a3a8b0b4c8e767af6ff023678df6b224 100644
+--- a/crates/ui-egui/src/ribbon/context_menu.rs
++++ b/crates/ui-egui/src/ribbon/context_menu.rs
+@@ -18,7 +18,7 @@ fn row(ui: &mut Ui, label: &str, id: &str, params: Value) {
+ /// The rows of a ribbon control's context menu: put its command on (or take it off) the Quick Access Toolbar, then the
+ /// customize rows (#379). `qat` holds the toolbar's command ids and `qat_shown` whether the toolbar is visible. A
+ /// request with no command gets the customize rows alone.
+-pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_shown: bool) {
++pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_shown: bool, collapsed: bool) {
+     if let Some(command) = &req.command {
+         let id = command.id.as_str();
+         if qat.iter().any(|q| q == id) {
+@@ -28,13 +28,26 @@ pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_sho
+         }
+         Divider::horizontal().show(ui);
+     }
++    display_rows(ui, collapsed);
+     customize_rows(ui, qat_shown);
+ }
+ 
+ /// The rows of a command's context menu from the app's state: the title bar's Quick Access Toolbar uses it.
+ pub(crate) fn command_menu(ui: &mut Ui, app: &mut WordApp, req: &RibbonMenuRequest) {
+     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
+-    rows(ui, req, &qat, app.ui.quick_access_toolbar);
++    rows(ui, req, &qat, app.ui.quick_access_toolbar, app.ui.ribbon_collapsed);
++}
++
++/// How the ribbon shows, as Word's Ribbon Display Options: the tabs alone, dropping their groups down on a click, or
++/// the whole ribbon always.
++fn display_rows(ui: &mut Ui, collapsed: bool) {
++    for (label, value) in [(tl!("Show Tabs"), true), (tl!("Always Show Ribbon"), false)] {
++        MenuItem::command(CommandRef::with_params("ui.collapseRibbon", json!({"value": value})))
++            .label(label.to_string())
++            .radio_mark(collapsed == value)
++            .show(ui);
++    }
++    Divider::horizontal().show(ui);
+ }
+ 
+ fn customize_rows(ui: &mut Ui, qat_shown: bool) {
+diff --git a/crates/ui-egui/src/ribbon/design.rs b/crates/ui-egui/src/ribbon/design.rs
+index 455e7bbd2d165e7ba9ce18d64a543ec1b92526a1..8162c6fa49a1c3e1eb1fc56d875db882c88a1cc9 100644
+--- a/crates/ui-egui/src/ribbon/design.rs
++++ b/crates/ui-egui/src/ribbon/design.rs
+@@ -1,9 +1,9 @@
+ use super::common::menu_button;
+ use super::{WordApp, json};
+ use crate::colors::Target;
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::display::Divider;
+diff --git a/crates/ui-egui/src/ribbon/draw.rs b/crates/ui-egui/src/ribbon/draw.rs
+index 4fd8de463696bebd3d315aee7f1658745ea2fb70..c410549e2b73a34db06df28e784ea29cc6a3e367 100644
+--- a/crates/ui-egui/src/ribbon/draw.rs
++++ b/crates/ui-egui/src/ribbon/draw.rs
+@@ -1,9 +1,9 @@
+ use super::common::menu_button;
+ use super::{WordApp, json};
+ use crate::colors::Target;
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, SplitButton, SplitMenu, ToggleButton};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::Stack;
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 7b747ad76256a2484aaded4cdaa37ebca2820233..61023f90f995e7d42686a833ec8a88a527b7f59e 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -1,5 +1,6 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{EditEvent, IconId, keyed};
+-use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
++use craft::menu::CommandRef;
+ use craft::theme::variant::Tone;
+ use craft::theme::{Emphasis, Variant};
+ use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
+@@ -100,7 +101,7 @@ fn wheel_run_box<R>(
+ }
+ 
+ /// The Home tab's Font box over `current`, the selection's font.
+-fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
++pub(super) fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+     let key = egui::Id::unique("home.font.wheelRun");
+     let (edit, picked, wheel_commit) = wheel_run_box(
+         ui,
+@@ -130,7 +131,7 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+ }
+ 
+ /// The Home tab's Font Size box over `current`, the selection's formatted font size.
+-fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
++pub(super) fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+     let key = egui::Id::unique("home.fontSize.wheelRun");
+     let (edit, editing, wheel_commit) = wheel_run_box(
+         ui,
+@@ -189,7 +190,7 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
+ 
+ /// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
+ /// it on across several uses (selected look), like Word. Esc or another click turns it off.
+-fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
++pub(super) fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
+     let sticky = matches!(app.session.painter, Some((_, _, true)));
+     let armed = app.session.painter.is_some();
+     let mut button = Button::command(CommandRef::with_params("edit.formatPainter", json!({})))
+@@ -225,7 +226,7 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
+ }
+ 
+ /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
+-fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
++pub(super) fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
+     let source = keyed(&BULLETS, |c| *c);
+     let out = TileGrid::new(tl!("Bullet Library").to_string())
+@@ -267,7 +268,7 @@ fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect,
+ }
+ 
+ /// The Text Effects and Typography menu.
+-fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
++pub(super) fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     super::galleries::wordart(ui, cx, app, "format.textEffects");
+     Divider::horizontal().show(ui);
+     let theme = app.session.doc.settings.theme_colors.clone();
+@@ -287,7 +288,7 @@ fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     }
+ }
+ 
+-fn format_font_size(s: f64) -> String {
++pub(super) fn format_font_size(s: f64) -> String {
+     if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") }
+ }
+ 
+diff --git a/crates/ui-egui/src/ribbon/insert.rs b/crates/ui-egui/src/ribbon/insert.rs
+index deef85b5232905ff2e331701821f8d23fcdc17fc..f1fc05f8d2189c902f624efc6a47ab545a1fe8c7 100644
+--- a/crates/ui-egui/src/ribbon/insert.rs
++++ b/crates/ui-egui/src/ribbon/insert.rs
+@@ -1,8 +1,8 @@
+ use super::common::menu_button;
+ use super::{WordApp, json};
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{DisplayOrder, IconId, ItemSource, SizeHint};
+ use craft::keymap::CommandRef;
+-use craft::menu::{RibbonGroup, RibbonRow};
+ use craft::pages::ui::TableSizePicker;
+ use craft::ui::buttons::{Arrangement, Button, IconButton};
+ use craft::ui::contract::{ActivateOn, BodyCx, CollectionEvent, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+@@ -346,7 +346,7 @@ pub(crate) fn symbol_tip(glyph: &str, font: &str) -> String {
+ 
+ /// The recent and common characters as a compact grid; a click inserts the character, remembers it and closes
+ /// the menu.
+-fn symbol_grid(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
++pub(super) fn symbol_grid(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     // Recently used symbols first (their font on hover), then common ones.
+     let mut items: Vec<(String, String)> = app.ui.recent_symbols.iter().map(|r| (r.ch.clone(), r.font.clone())).collect();
+     for (c, _) in DEFAULT_SYMBOLS {
+@@ -398,7 +398,7 @@ pub(super) fn drop_cap_payload(position: &str) -> serde_json::Value {
+ 
+ /// Insert › Drop Cap's menu (#2601): None, Dropped and In margin (the current one marked),
+ /// then the Drop Cap dialog.
+-fn drop_cap_items(ui: &mut Ui, app: &mut WordApp) {
++pub(super) fn drop_cap_items(ui: &mut Ui, app: &mut WordApp) {
+     let state = wordcraft_engine::cmd::insert::drop_cap_state(&app.session);
+     for (label, v) in [("None", "none"), ("Dropped", "dropped"), ("In margin", "margin")] {
+         MenuItem::command(CommandRef::with_params("insert.dropCap", drop_cap_payload(v)))
+diff --git a/crates/ui-egui/src/ribbon/layout.rs b/crates/ui-egui/src/ribbon/layout.rs
+index f838b5ae24c77b3004a539f4b3b4382b875a6eb5..db1ebcec1d683a53e606aa213c276bbf71326e69 100644
+--- a/crates/ui-egui/src/ribbon/layout.rs
++++ b/crates/ui-egui/src/ribbon/layout.rs
+@@ -1,5 +1,5 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{ColumnWidth, IconId};
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::theme::ControlSize;
+ use craft::ui::buttons::{Arrangement, Button};
+ use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+@@ -9,7 +9,7 @@ use craft::ui::menu::MenuItem;
+ use craft::ui::runtime::commands::CommandRef;
+ use craft::ui::runtime::env::UnitKind;
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ 
+ use super::arrange::{align_menu, group_menu, rotate_menu, wrap_menu};
+ use super::common::{menu_button, size_menu};
+@@ -165,6 +165,7 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             }
+             let rp = wordcraft_engine::cmd::para::selection_para(&app.session);
+             let lengths = crate::options::lengths(app.session.units());
++            let step = super::common::length_step(app);
+             let mut left = Some(f64::from(rp.indent_left));
+             let mut right = Some(f64::from(rp.indent_right));
+             let mut before = Some(f64::from(rp.space_before));
+@@ -179,7 +180,11 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                     heading_row(ui, caption("Indent"));
+                     Grid::new(&PARAGRAPH_GRID).gap(Gap::Tight).show(ui, |ui, _| {
+                         caption("Left:").show(ui);
+-                        let field = NumberField::length(tl!("Left"), Bind::bound(&mut left), lengths).range(-792.0..=1584.0).fixed_decimals(2);
++                        let field = NumberField::length(tl!("Left"), Bind::bound(&mut left), lengths)
++                            .step_arrows(StepArrows::Trailing)
++                            .step(step)
++                            .range(-792.0..=1584.0)
++                            .fixed_decimals(2);
+                         let out = field.size(ControlSize::Md).show(ui);
+                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                             if let Some(pt) = v {
+@@ -187,7 +192,11 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                             }
+                         });
+                         caption("Right:").show(ui);
+-                        let field = NumberField::length(tl!("Right"), Bind::bound(&mut right), lengths).range(-792.0..=1584.0).fixed_decimals(2);
++                        let field = NumberField::length(tl!("Right"), Bind::bound(&mut right), lengths)
++                            .step_arrows(StepArrows::Trailing)
++                            .step(step)
++                            .range(-792.0..=1584.0)
++                            .fixed_decimals(2);
+                         let out = field.size(ControlSize::Md).show(ui);
+                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                             if let Some(pt) = v {
+@@ -200,7 +209,11 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                     heading_row(ui, caption("Spacing"));
+                     Grid::new(&PARAGRAPH_GRID).gap(Gap::Tight).show(ui, |ui, _| {
+                         caption("Before:").show(ui);
+-                        let field = NumberField::new(tl!("Before"), Bind::bound(&mut before)).unit_kind(UnitKind::Points).range(0.0..=1584.0);
++                        let field = NumberField::new(tl!("Before"), Bind::bound(&mut before))
++                            .step_arrows(StepArrows::Trailing)
++                            .step(6.0)
++                            .unit_kind(UnitKind::Points)
++                            .range(0.0..=1584.0);
+                         let out = field.size(ControlSize::Md).show(ui);
+                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                             if let Some(pt) = v {
+@@ -208,7 +221,11 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                             }
+                         });
+                         caption("After:").show(ui);
+-                        let field = NumberField::new(tl!("After"), Bind::bound(&mut after)).unit_kind(UnitKind::Points).range(0.0..=1584.0);
++                        let field = NumberField::new(tl!("After"), Bind::bound(&mut after))
++                            .step_arrows(StepArrows::Trailing)
++                            .step(6.0)
++                            .unit_kind(UnitKind::Points)
++                            .range(0.0..=1584.0);
+                         let out = field.size(ControlSize::Md).show(ui);
+                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                             if let Some(pt) = v {
+diff --git a/crates/ui-egui/src/ribbon/mailings.rs b/crates/ui-egui/src/ribbon/mailings.rs
+index 18909e3551b08916c8480c16c6d61f4a53b032cb..03110df94638ee0b1978ae44a14f01184ef1565b 100644
+--- a/crates/ui-egui/src/ribbon/mailings.rs
++++ b/crates/ui-egui/src/ribbon/mailings.rs
+@@ -1,13 +1,13 @@
+ use super::common::menu_button;
+ use super::{WordApp, json};
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, IconButton};
+ use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::{Row, Stack};
+ use craft::ui::menu::MenuItem;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ 
+ pub(super) fn mailings(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+     row.group(RibbonGroup::new("Create", crate::tl!("Create"), IconId::new("envelope").into()), |ui| {
+@@ -156,6 +156,7 @@ fn record_box(ui: &mut egui::Ui, app: &mut WordApp) {
+     let on = !app.session.merge.rows.is_empty();
+     let shown = on.then(|| (app.session.merge.record + 1) as f64);
+     let out = NumberField::new(crate::tl!("Record"), Bind::given(shown))
++        .step_arrows(StepArrows::Trailing)
+         .enabled(on)
+         .range(1.0..=app.session.merge.rows.len().max(1) as f64)
+         .tooltip(crate::tl!("Go to Record"))
+diff --git a/crates/ui-egui/src/ribbon/peek.rs b/crates/ui-egui/src/ribbon/peek.rs
+index f87c2646da7cfff2a229add38e9cd30a9bea3982..01acabef7136557ad6246aef193769c7f4664653 100644
+--- a/crates/ui-egui/src/ribbon/peek.rs
++++ b/crates/ui-egui/src/ribbon/peek.rs
+@@ -2,15 +2,17 @@
+ //! groups over the top of the page, and a press anywhere else puts them away. The page keeps its place under them.
+ 
+ use craft::behavior::IconId;
+-use craft::menu::{Ribbon, RibbonOutput, RibbonTab};
+-use craft::ui::contract::{Bind, Pad, ShowContainer as _};
++use craft::menu::{Ribbon, RibbonMenuRequest, RibbonOutput, RibbonTab};
++use craft::ui::contract::overlay::Anchor;
++use craft::ui::contract::{Bind, Pad, ShowContainer as _, Trigger};
+ use craft::ui::layout_components::Stack;
++use craft::ui::menu::Menu;
+ use craft::ui::runtime::inspect::Recorded;
+ use craft::ui::style::SurfaceKind;
+ use egui::{Rect, Sense, Ui, UiBuilder};
+ use std::sync::Arc;
+ 
+-use super::{RIBBON_LOOK, context_menu, custom_groups, tab_body};
++use super::{RIBBON_LOOK, RibbonRow, context_menu, custom_groups, tab_body};
+ use crate::WordApp;
+ use crate::chrome::Screen;
+ 
+@@ -25,6 +27,8 @@ pub(crate) struct Peek {
+     strip: Option<Rect>,
+     /// Their controls, for the keytips.
+     controls: Option<Arc<Recorded>>,
++    /// The right click whose menu is open.
++    menu: Option<RibbonMenuRequest>,
+ }
+ 
+ impl Peek {
+@@ -141,9 +145,7 @@ pub(crate) fn show_over(app: &mut WordApp, ui: &mut Ui, room: Rect) {
+     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
+     let qat_shown = app.ui.quick_access_toolbar;
+     // The groups take the pointer from the page under them, in the gaps between the buttons too.
+-    if let Some(rect) = app.chrome.peek.rect {
+-        ui.interact(rect, ui.scope_id().with("ribbon-peek"), Sense::click_and_drag());
+-    }
++    let under = app.chrome.peek.rect.map(|rect| ui.interact(rect, ui.scope_id().with("ribbon-peek"), Sense::click_and_drag()));
+     let out = ui
+         .scope_builder(UiBuilder::new().id_salt("ribbon-peek").max_rect(room), |ui| {
+             // No tabs: the strip above has them, and this draws the row alone.
+@@ -154,19 +156,24 @@ pub(crate) fn show_over(app: &mut WordApp, ui: &mut Ui, room: Rect) {
+                 .pad(Pad::None)
+                 .fill_width()
+                 .show(ui, |ui, _| {
+-                    Ribbon::new(label.clone(), &none, Bind::given(tab.clone()))
+-                        .context_menu(&mut |ui, request, _| context_menu::rows(ui, request, &qat, qat_shown))
+-                        .look(RIBBON_LOOK)
+-                        .launcher_icon(IconId::new("launcher"))
+-                        .show(ui, |row, key| match &entry {
+-                            Some(e) if e.custom => custom_groups(row, app, &e.groups),
+-                            _ => {
+-                                tab_body(row, app, key.as_str());
+-                                if let Some(e) = &entry {
+-                                    custom_groups(row, app, &e.groups);
++                    Ribbon::new(label.clone(), &none, Bind::given(tab.clone())).look(RIBBON_LOOK).launcher_icon(IconId::new("launcher")).show(
++                        ui,
++                        |row, key| {
++                            let mut add = |group: craft::menu::RibbonGroup<'_>, body: &mut dyn FnMut(&mut Ui)| {
++                                row.group(group, |ui| body(ui));
++                            };
++                            let row = &mut RibbonRow::over(&mut add);
++                            match &entry {
++                                Some(e) if e.custom => custom_groups(row, app, &e.groups),
++                                _ => {
++                                    tab_body(row, app, key.as_str());
++                                    if let Some(e) = &entry {
++                                        custom_groups(row, app, &e.groups);
++                                    }
+                                 }
+                             }
+-                        })
++                        },
++                    )
+                 })
+                 .inner
+         })
+@@ -180,6 +187,32 @@ pub(crate) fn show_over(app: &mut WordApp, ui: &mut Ui, room: Rect) {
+         peek.rect = out.row;
+         peek.controls = out.controls;
+     }
++    if let Some(under) = under {
++        own_menu(app, ui, &under, &qat, qat_shown);
++    }
++}
++
++/// The right-click menu of the groups. The page under them has a say in every press, so the framework does not hand
++/// its own right clicks here; they are read from the pointer, and the control from where it was drawn.
++fn own_menu(app: &mut WordApp, ui: &mut Ui, under: &egui::Response, qat: &[String], qat_shown: bool) {
++    let at = ui.ctx().input(|i| i.pointer.secondary_clicked().then(|| i.pointer.interact_pos()).flatten());
++    if let Some(at) = at.filter(|at| {
++        app.chrome.peek.covers(*at) && ui.ctx().layer_id_at(*at).is_none_or(|l| l.order == egui::Order::Background) && !ui.is_sizing_pass()
++    }) {
++        let elements = app.chrome.peek.controls.iter().flat_map(|c| &c.elements);
++        let on = elements.filter(|e| e.part.is_none() && e.command.is_some() && e.rect.contains(at)).max_by_key(|e| e.depth);
++        app.chrome.peek.menu = Some(RibbonMenuRequest::new(on.and_then(|e| e.command.clone()), at));
++    }
++    let Some(request) = app.chrome.peek.menu.clone() else { return };
++    let mut open = true;
++    let shown = Menu::new(tl!("Ribbon menu").to_string())
++        .opened_by(under, Trigger::Manual)
++        .anchor(Anchor::Point(request.at))
++        .open(Bind::bound(&mut open))
++        .show(ui, |ui, _| context_menu::rows(ui, &request, qat, qat_shown, true));
++    if !open || shown.output.closed.is_some() {
++        app.chrome.peek.menu = None;
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -323,4 +356,41 @@ mod tests {
+         crate::test_harness::frames(&mut h, 40);
+         assert!(!h.state().ui.ribbon_collapsed && !open(&h), "the ribbon is back in its place");
+     }
++
++    fn right_click(h: &mut Rig, at: Pos2) {
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(h, 2);
++        for pressed in [true, false] {
++            h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(h, 1);
++        }
++        crate::test_harness::frames(h, 8);
++    }
++
++    #[test]
++    fn a_right_click_on_the_ribbon_opens_its_own_menu_and_never_the_pages() {
++        for pinned in [false, true] {
++            for (what, frac) in [("button", None), ("gap", Some(0.985)), ("title", Some(0.5))] {
++                let mut h = rig();
++                if pinned {
++                    h.state_mut().run("ui.collapseRibbon", json!({})).unwrap();
++                    crate::test_harness::frames(&mut h, 40);
++                } else {
++                    let home = tab(&h, "Home");
++                    click(&mut h, home);
++                    assert!(open(&h));
++                }
++                let strip = h.state().chrome.peek.strip.unwrap();
++                let at = match frac {
++                    None => h.query_all_by_label("Bold").map(|n| n.rect()).find(|r| r.top() > strip.bottom() - 2.0).unwrap().center(),
++                    Some(x) => pos2(1440.0 * x, strip.bottom() + if what == "title" { 86.0 } else { 40.0 }),
++                };
++                right_click(&mut h, at);
++                assert!(!h.state().canvas.context_menu_open, "pinned {pinned}, {what} at {at:?}: the page's menu stays shut");
++                for row in ["Show Tabs", "Always Show Ribbon", "Customize the Ribbon…", "Customize Quick Access Toolbar…"] {
++                    assert!(h.query_all_by_label(row).next().is_some(), "pinned {pinned}, {what}: {row}");
++                }
++            }
++        }
++    }
+ }
+diff --git a/crates/ui-egui/src/ribbon/picture.rs b/crates/ui-egui/src/ribbon/picture.rs
+index c47ae791825f487d6701b7576bbbd86ce72e2ed4..8d3f0435714969410bced120ce980fbdeb8a4156 100644
+--- a/crates/ui-egui/src/ribbon/picture.rs
++++ b/crates/ui-egui/src/ribbon/picture.rs
+@@ -1,5 +1,5 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
+ use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::display::{Divider, Text};
+@@ -8,7 +8,7 @@ use craft::ui::menu::MenuItem;
+ use craft::ui::runtime::commands::CommandRef;
+ use craft::ui::runtime::env::UnitKind;
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ 
+ use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
+ use wordcraft_engine::cmd::objects::drawn_frame_size;
+@@ -73,7 +73,11 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                 Divider::horizontal().show(ui);
+                 // The engine has no transparency read, so the exact field starts empty each time the menu opens.
+                 let mut exact: Option<f64> = None;
+-                let out = NumberField::new(tl!("Transparency"), Bind::bound(&mut exact)).unit_kind(UnitKind::Percent).range(0.0..=100.0).show(ui);
++                let out = NumberField::new(tl!("Transparency"), Bind::bound(&mut exact))
++                    .step_arrows(StepArrows::Trailing)
++                    .unit_kind(UnitKind::Percent)
++                    .range(0.0..=100.0)
++                    .show(ui);
+                 apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                     if let Some(percent) = v {
+                         let _ = app.run("picture.transparency", json!({"percent": percent}));
+@@ -157,7 +161,11 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                 for (i, side) in ["L", "T", "R", "B"].into_iter().enumerate() {
+                     Text::new(tl!(side)).role(TypeRole::Caption).show(ui);
+                     let mut v = Some(f64::from(crop0[i]) * 100.0);
+-                    let out = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(UnitKind::Percent).range(0.0..=95.0).show(ui);
++                    let out = NumberField::new(tl!(side), Bind::bound(&mut v))
++                        .step_arrows(StepArrows::Trailing)
++                        .unit_kind(UnitKind::Percent)
++                        .range(0.0..=95.0)
++                        .show(ui);
+                     apply_edits(app, out.edit.events, |app, v: Option<f64>| {
+                         let Some(v) = v else { return };
+                         let mut c = crop0;
+diff --git a/crates/ui-egui/src/ribbon/references.rs b/crates/ui-egui/src/ribbon/references.rs
+index c2e8424dd84c204fd2fcd36e7029a8324d00e7e4..cfa12d1cfa94c034853df48490c02ffbb3415b50 100644
+--- a/crates/ui-egui/src/ribbon/references.rs
++++ b/crates/ui-egui/src/ribbon/references.rs
+@@ -1,8 +1,8 @@
+ use super::common::menu_button;
+ use super::{WordApp, json};
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::display::Divider;
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index 7402e25174f481dba3c21a9c0c297e32e84f0271..1ab56a40290ac60ef4e1ae3d914d142d6880f202 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -1,6 +1,6 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+ use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::{Row, Stack};
+diff --git a/crates/ui-egui/src/ribbon/rich.rs b/crates/ui-egui/src/ribbon/rich.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb83184534ff16fd9fcf7308b224d043d70c92cc
+--- /dev/null
++++ b/crates/ui-egui/src/ribbon/rich.rs
+@@ -0,0 +1,580 @@
++//! The ribbon's own control for a command, wherever the user put it: on the Quick Access Toolbar or in a custom group,
++//! Bullets, Breaks or Table opens the same menu it opens on its built-in tab, as in Word.
++
++use craft::keymap::CommandRef;
++use craft::pages::ui::TableSizePicker;
++use craft::theme::Variant;
++use craft::ui::buttons::{Arrangement, Button, SplitButton, SplitMenu, ToggleButton};
++use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
++use craft::ui::display::Divider;
++use craft::ui::menu::{Menu, MenuItem};
++use craft::ui::primitives::IconSpec;
++use egui::{Response, Ui};
++use serde_json::{Value, json};
++
++use super::common::{MENU_ARROW, icon_only, size_menu};
++use super::home::{bullets_menu, font_family_box, font_size_box, format_font_size, format_painter_button, text_effects_menu};
++use super::insert::{drop_cap_items, symbol_grid};
++use super::layout::{columns_items, margins_items, orientation_items};
++use super::underline::underline_menu;
++use crate::WordApp;
++use crate::colors::{Remember, Target};
++
++/// Where the control goes.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Place {
++    /// The Quick Access Toolbar: the icon alone.
++    Toolbar,
++    /// A custom group of up to three commands: large.
++    Large,
++    /// A longer custom group: small, with its label.
++    Small,
++}
++
++/// The control of command `id` on the Quick Access Toolbar; `None` for a command that is only a button.
++pub(crate) fn on_toolbar(ui: &mut Ui, app: &mut WordApp, id: &str) -> Option<Response> {
++    icon_only(ui, |ui| control(ui, app, id, Place::Toolbar))
++}
++
++/// The right-click menu of a toolbar control. The control's own menu opens from the same button, so this one is held open
++/// here instead of by the button, which would open both on a click.
++pub(crate) fn context_menu(ui: &mut Ui, app: &mut WordApp, on: &Response, request: &craft::menu::RibbonMenuRequest) {
++    let slot = on.id.with("toolbar-menu");
++    let asked = ui.ctx().input(|i| i.pointer.secondary_clicked() && i.pointer.interact_pos().is_some_and(|at| on.rect.contains(at)));
++    let was = ui.data(|d| d.get_temp::<bool>(slot)).unwrap_or(false);
++    let mut open = was || asked;
++    if !open {
++        return;
++    }
++    ui.push_id(slot, |ui| {
++        let under = ui.interact(on.rect, slot.with("opener"), egui::Sense::hover());
++        let shown = Menu::new(tl!("Quick Access Toolbar").to_string())
++            .opened_by(&under, Trigger::Manual)
++            .open(Bind::bound(&mut open))
++            .show(ui, |ui, _| super::command_menu(ui, app, request));
++        if shown.output.closed.is_some() {
++            open = false;
++        }
++    });
++    ui.data_mut(|d| d.insert_temp(slot, open));
++}
++
++/// The control of command `id` in a custom group; false for a command that is only a button.
++pub(super) fn on_ribbon(ui: &mut Ui, app: &mut WordApp, id: &str, large: bool) -> bool {
++    control(ui, app, id, if large { Place::Large } else { Place::Small }).is_some()
++}
++
++/// What a command's button does beside opening its menu.
++enum Kind {
++    /// The button opens the menu.
++    Menu,
++    /// The button runs the command with these parameters, its arrow opens the menu.
++    Split(Value),
++}
++
++fn kind(id: &str, place: Place) -> Option<Kind> {
++    Some(match id {
++        "para.bullets" | "para.numbering" | "para.multilevel" | "format.underline" | "edit.paste" => Kind::Split(json!({})),
++        "para.borders" => Kind::Split(json!({"kind": "bottom"})),
++        "insert.table"
++        | "layout.break"
++        | "layout.margins"
++        | "layout.orientation"
++        | "layout.size"
++        | "layout.columns"
++        | "layout.lineNumbers"
++        | "layout.hyphenation"
++        | "layout.textDirection"
++        | "para.lineSpacing"
++        | "format.changeCase"
++        | "format.textEffects"
++        | "insert.header"
++        | "insert.footer"
++        | "insert.pageNumber"
++        | "insert.wordArt"
++        | "insert.dropCap"
++        | "insert.symbol" => Kind::Menu,
++        // On the toolbar Select All selects at once; on the ribbon it is the Select menu, as on Home.
++        "select.all" if place != Place::Toolbar => Kind::Menu,
++        _ => return None,
++    })
++}
++
++fn control(ui: &mut Ui, app: &mut WordApp, id: &str, place: Place) -> Option<Response> {
++    let label = app.session.registry.get(id).map(|spec| tl!(spec.label).to_string())?;
++    match id {
++        "format.font" | "format.size" => {
++            let st = wordcraft_engine::cmd::format::cached_state(&app.session);
++            let shown = ui.scope(|ui| {
++                if id == "format.font" {
++                    font_family_box(ui, app, st.get("font").and_then(Value::as_str).unwrap_or(""));
++                } else {
++                    let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
++                    font_size_box(ui, app, &size);
++                }
++            });
++            return Some(shown.response);
++        }
++        "format.highlight" => return Some(crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color")).response),
++        "format.color" => {
++            let target = Target::cmd("format.color").remember(Remember::FontColor);
++            return Some(crate::colors::font_color_split(ui, app, tl!("Font Color"), target).response);
++        }
++        "para.shading" => {
++            let target = Target::cmd("para.shading").remember(Remember::Shading);
++            return Some(crate::colors::shading_split(ui, app, tl!("Shading"), target).response);
++        }
++        "edit.formatPainter" if place != Place::Toolbar => return Some(ui.scope(|ui| format_painter_button(ui, app)).response),
++        _ => {}
++    }
++    // The menu of the ribbon's Select button has more than Select All.
++    let label = if id == "select.all" && place != Place::Toolbar { tl!("Select").to_string() } else { label };
++    let icon = crate::icons::for_command(id);
++    if place != Place::Toolbar
++        && let Some(on) = toggled(app, id)
++    {
++        let face = ToggleButton::command(CommandRef::new(id)).icon(icon).label(label).selected(on);
++        let out = if place == Place::Large { face.arrangement(Arrangement::Stacked) } else { face }.show(ui);
++        return Some(out.response.clone());
++    }
++    match kind(id, place)? {
++        Kind::Menu => {
++            let mut face = Button::new(label.clone()).icon(icon).tooltip(label.clone());
++            match place {
++                Place::Large => face = face.arrangement(Arrangement::Stacked),
++                // Flat, as the toolbar's other buttons.
++                Place::Toolbar => face = face.variant(Variant::GHOST),
++                Place::Small => {}
++            }
++            let command = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(id));
++            if !command.enabled
++                && let Some(hint) = command.hint.clone()
++            {
++                face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
++            }
++            let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(command.enabled).show(ui).response;
++            if !ui.is_sizing_pass() && place != Place::Toolbar {
++                crate::keytips::note_menu_button(ui.ctx(), opener.id, Some(id));
++            }
++            let out = Menu::new(label).opened_by(&opener, Trigger::Click).show(ui, |ui, cx| menu(ui, cx, app, id)).output;
++            if id == "insert.table" && out.closed.is_some() {
++                app.canvas.table_preview = None;
++            }
++            Some(opener)
++        }
++        Kind::Split(params) => {
++            let on = split_on(app, id);
++            let mut face =
++                SplitButton::<String>::command(CommandRef::with_params(id, params), SplitMenu::Body(Box::new(|ui, cx| menu(ui, cx, app, id))))
++                    .label(label.clone())
++                    .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", &label)]))
++                    .icon(icon)
++                    .selected(on)
++                    .tooltip(label.clone());
++            match place {
++                Place::Large => face = face.arrangement(Arrangement::Stacked),
++                Place::Toolbar => face = face.variant(Variant::GHOST),
++                Place::Small => {}
++            }
++            Some(face.show(ui).response)
++        }
++    }
++}
++
++/// Whether a command that turns something on and off is on; `None` for any other command.
++fn toggled(app: &WordApp, id: &str) -> Option<bool> {
++    let flag = match id {
++        "format.bold" => "bold",
++        "format.italic" => "italic",
++        "format.strikethrough" => "strike",
++        "format.subscript" => "subscript",
++        "format.superscript" => "superscript",
++        "format.border" => "border",
++        "view.marks" => return Some(app.session.view.marks),
++        _ => return None,
++    };
++    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
++    Some(st.get(flag).and_then(Value::as_bool).unwrap_or(false))
++}
++
++fn split_on(app: &WordApp, id: &str) -> bool {
++    if id == "format.underline" {
++        let st = wordcraft_engine::cmd::format::cached_state(&app.session);
++        return st.get("underline").and_then(Value::as_bool).unwrap_or(false);
++    }
++    let numbering = app.session.doc.para_at(&app.session.sel.focus).and_then(|_| wordcraft_engine::cmd::para::selection_para(&app.session).numbering);
++    let lists = wordcraft_engine::cmd::para::list_buttons(&app.session.doc, numbering);
++    match id {
++        "para.bullets" => lists.bullets,
++        "para.numbering" => lists.numbering,
++        "para.multilevel" => lists.multilevel,
++        _ => false,
++    }
++}
++
++/// A row that runs `id` with `params`.
++fn row(ui: &mut Ui, label: &str, id: &str, params: Value) {
++    MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui);
++}
++
++fn line(ui: &mut Ui) {
++    Divider::horizontal().show(ui);
++}
++
++/// The rows of the menu command `id` opens on its built-in tab.
++fn menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, id: &str) {
++    let dialog = |ui: &mut Ui, label: &str, name: &str| row(ui, label, "ui.dialog", json!({"name": name}));
++    match id {
++        "para.bullets" => bullets_menu(ui, cx, app),
++        "para.numbering" => numbering(ui),
++        "para.multilevel" => multilevel(ui),
++        "para.borders" => borders(ui),
++        "format.underline" => underline_menu(ui, app),
++        "format.textEffects" => text_effects_menu(ui, cx, app),
++        "format.changeCase" => {
++            for (label, mode) in [
++                ("Sentence case.", "sentence"),
++                ("lowercase", "lower"),
++                ("UPPERCASE", "upper"),
++                ("Capitalize Each Word", "title"),
++                ("tOGGLE cASE", "toggle"),
++            ] {
++                row(ui, label, id, json!({"mode": mode}));
++            }
++        }
++        "edit.paste" => {
++            crate::canvas::context_menu::paste_menu_item(app, ui);
++            for (label, id) in [
++                ("Keep Text Only", "edit.pasteText"),
++                ("Merge Formatting", "edit.pasteMerge"),
++                ("Paste as Nested Table", "edit.pasteNestedTable"),
++                ("Paste Special…", "edit.pasteSpecial"),
++            ] {
++                row(ui, label, id, json!({}));
++            }
++        }
++        "select.all" => {
++            for (label, id) in [("Select All", "select.all"), ("Select Paragraph", "select.paragraph"), ("Select Sentence", "select.sentence")] {
++                row(ui, label, id, json!({}));
++            }
++        }
++        "para.lineSpacing" => {
++            for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {
++                MenuItem::command(CommandRef::with_params(id, json!({"value": v}))).label(format!("{v}")).show(ui);
++            }
++            line(ui);
++            for (label, id) in [
++                ("Add Space Before Paragraph", "para.addSpaceBefore"),
++                ("Remove Space After Paragraph", "para.removeSpaceAfter"),
++                ("Line Spacing Options…", "para.dialog"),
++            ] {
++                row(ui, label, id, json!({}));
++            }
++        }
++        "insert.table" => table(ui, cx, app),
++        "layout.break" => {
++            MenuItem::heading(tl!("Page Breaks")).show(ui);
++            for (l, k) in [("Page", "page"), ("Column", "column"), ("Text Wrapping", "textWrapping")] {
++                row(ui, l, id, json!({"kind": k}));
++            }
++            MenuItem::heading(tl!("Section Breaks")).show(ui);
++            for (l, k) in [("Next Page", "nextPage"), ("Continuous", "continuous"), ("Even Page", "evenPage"), ("Odd Page", "oddPage")] {
++                row(ui, l, id, json!({"kind": k}));
++            }
++        }
++        "layout.margins" => margins_items(ui, app),
++        "layout.orientation" => orientation_items(ui, app),
++        "layout.size" => size_menu(ui, app),
++        "layout.columns" => columns_items(ui, app),
++        "layout.lineNumbers" => {
++            for (l, v) in
++                [("None", "none"), ("Continuous", "continuous"), ("Restart Each Page", "restartPage"), ("Restart Each Section", "restartSection")]
++            {
++                row(ui, l, id, json!({"value": v}));
++            }
++            line(ui);
++            dialog(ui, "Line Numbering Options…", "lineNumbers");
++        }
++        "layout.hyphenation" => {
++            let on = app.session.doc.settings.auto_hyphenation;
++            for (label, value) in [("Automatic", true), ("None", false)] {
++                MenuItem::command(CommandRef::with_params(id, json!({"value": value}))).label(tl!(label)).radio_mark(on == value).show(ui);
++            }
++            dialog(ui, "Manual…", "manualHyphenation");
++            line(ui);
++            dialog(ui, "Hyphenation Options…", "hyphenation");
++        }
++        "layout.textDirection" => {
++            use wordcraft_doc::props::TextDirection;
++            let dir = wordcraft_engine::cmd::page::text_direction_at(&app.session);
++            for (label, d) in
++                [("Horizontal", TextDirection::Horizontal), ("Rotate all text 90°", TextDirection::Down), ("Rotate all text 270°", TextDirection::Up)]
++            {
++                MenuItem::command(CommandRef::with_params(id, json!({"value": d.ooxml()}))).label(tl!(label)).radio_mark(dir == d).show(ui);
++            }
++        }
++        "insert.header" | "insert.footer" => {
++            let header = id == "insert.header";
++            row(ui, "Blank", id, json!({"preset": "blank"}));
++            row(ui, "Blank (Three Columns)", id, json!({"preset": "blankThree"}));
++            if header {
++                row(ui, "Document Title", id, json!({"preset": "title"}));
++            } else {
++                row(ui, "Page Number", id, json!({"preset": "pageNumber"}));
++            }
++            line(ui);
++            let own = if header {
++                [("Edit Header", "insert.editHeader"), ("Remove Header", "insert.removeHeader")]
++            } else {
++                [("Edit Footer", "insert.editFooter"), ("Remove Footer", "insert.removeFooter")]
++            };
++            for (label, id) in own {
++                row(ui, label, id, json!({}));
++            }
++        }
++        "insert.pageNumber" => {
++            row(ui, "Top of Page", id, json!({"position": "top", "align": "right"}));
++            row(ui, "Bottom of Page", id, json!({"position": "bottom", "align": "center"}));
++            row(ui, "Page X of Y", id, json!({"position": "bottom", "format": "x of y"}));
++            row(ui, "Current Position", id, json!({"position": "current"}));
++            dialog(ui, "Format Page Numbers…", "pageNumbers");
++        }
++        "insert.wordArt" => super::galleries::wordart(ui, cx, app, id),
++        "insert.dropCap" => drop_cap_items(ui, app),
++        "insert.symbol" => {
++            symbol_grid(ui, cx, app);
++            line(ui);
++            dialog(ui, "More Symbols…", "symbol");
++        }
++        _ => {}
++    }
++}
++
++const NUMBERING: [(&str, &str); 7] = [
++    ("1. 2. 3.", "numbered"),
++    ("1) 2) 3)", "numberedParen"),
++    ("I. II. III.", "outline"),
++    ("A. B. C.", "upperLetter"),
++    ("a) b) c)", "lowerLetter"),
++    ("a. b. c.", "lowerLetterDot"),
++    ("i. ii. iii.", "lowerRoman"),
++];
++
++fn numbering(ui: &mut Ui) {
++    for (l, k) in NUMBERING {
++        row(ui, l, "para.numbering", json!({"kind": k}));
++    }
++    line(ui);
++    row(ui, "Restart at 1", "para.restartNumbering", json!({}));
++    row(ui, "None", "para.numbering", json!({"off": true}));
++}
++
++fn multilevel(ui: &mut Ui) {
++    for (l, k) in [("1. 1.1. 1.1.1.", "legal"), ("I. A. 1. a.", "outline")] {
++        row(ui, l, "para.multilevel", json!({"kind": k}));
++    }
++    line(ui);
++    for (numbers, k) in [
++        (["1", "1.1", "1.1.1"], "headings"),
++        (["Article I.", "Section 1.01", "(a)"], "article"),
++        (["I.", "A.", "1."], "outlineHeadings"),
++        (["Chapter 1", "", ""], "chapter"),
++    ] {
++        let text = numbers
++            .iter()
++            .zip(["Heading 1", "Heading 2", "Heading 3"])
++            .map(|(n, h)| if n.is_empty() { tl!(h).to_string() } else { format!("{} {}", tl!(n), tl!(h)) })
++            .collect::<Vec<_>>()
++            .join(" / ");
++        MenuItem::command(CommandRef::with_params("list.multilevelPreset", json!({"preset": k}))).label(text).show(ui);
++    }
++    line(ui);
++    row(ui, "Define New Multilevel List…", "list.define", json!({}));
++    line(ui);
++    for lv in 0..9u64 {
++        let label = crate::i18n::fmt(tl!("Change to Level {n}"), &[("n", &(lv + 1).to_string())]);
++        MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": lv}))).label(label).show(ui);
++    }
++}
++
++fn borders(ui: &mut Ui) {
++    for (l, k) in [
++        ("Bottom Border", "bottom"),
++        ("Top Border", "top"),
++        ("Left Border", "left"),
++        ("Right Border", "right"),
++        ("No Border", "none"),
++        ("All Borders", "all"),
++        ("Outside Borders", "outside"),
++        ("Inside Borders", "inside"),
++    ] {
++        row(ui, l, "para.borders", json!({"kind": k}));
++    }
++    line(ui);
++    row(ui, "Horizontal Line", "insert.horizontalLine", json!({}));
++    row(ui, "Borders and Shading…", "para.borders", json!({}));
++}
++
++fn table(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
++    let out = TableSizePicker::new(tl!("Insert Table")).show(ui);
++    if let Some((rows, cols)) = out.picked {
++        if app.run("insert.table", json!({"rows": rows, "cols": cols})).is_ok() {
++            app.canvas.focus_page(ui.ctx());
++        }
++        app.canvas.table_preview = None;
++        cx.request_close();
++    } else {
++        app.canvas.table_preview = out.hovered;
++    }
++    line(ui);
++    row(ui, "Insert Table…", "ui.dialog", json!({"name": "insertTable"}));
++    let drawing = app.canvas.table_tool == Some(crate::table_pen::TableTool::Draw);
++    MenuItem::command(CommandRef::with_params("table.draw", json!({}))).label(tl!("Draw Table")).check(drawing).show(ui);
++    row(ui, "Convert Text to Table…", "table.fromText", json!({}));
++    Menu::submenu_row(ui, tl!("Quick Tables"), |ui, _| {
++        for (label, kind) in [("Tabular List", "tabular"), ("Matrix", "matrix"), ("Calendar", "calendar")] {
++            row(ui, label, "table.quick", json!({"kind": kind}));
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::{Event, PointerButton, Pos2, vec2};
++    use egui_kittest::kittest::{NodeT as _, Queryable as _};
++    use serde_json::{Value, json};
++
++    use crate::WordApp;
++
++    type Rig = egui_kittest::Harness<'static, WordApp>;
++
++    fn rig(layout: Value) -> Rig {
++        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
++        a.run("text.insert", json!({"text": "Words"})).unwrap();
++        a.run("tools.customizeRibbon", json!({ "layout": layout })).unwrap();
++        let mut h = crate::test_harness::builder().with_size(vec2(1500.0, 900.0)).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            a,
++        );
++        crate::test_harness::frames(&mut h, 20);
++        h
++    }
++
++    fn click(h: &mut Rig, at: Pos2) {
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(h, 2);
++        for pressed in [true, false] {
++            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(h, 1);
++        }
++        crate::test_harness::frames(h, 12);
++    }
++
++    /// Places of the controls whose name starts with `name`, topmost first.
++    fn places(h: &Rig, name: &str) -> Vec<egui::Rect> {
++        let mut out: Vec<egui::Rect> = h
++            .root()
++            .children_recursive()
++            .filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(name)))
++            .map(|n| n.rect())
++            .filter(|r| r.is_positive())
++            .collect();
++        out.sort_by(|a, b| a.top().total_cmp(&b.top()));
++        out
++    }
++
++    const TOOLBAR: [&str; 10] = [
++        "file.save",
++        "format.changeCase",
++        "para.bullets",
++        "para.multilevel",
++        "insert.table",
++        "layout.columns",
++        "layout.break",
++        "para.borders",
++        "format.color",
++        "view.marks",
++    ];
++
++    #[test]
++    fn a_toolbar_button_opens_the_menu_its_ribbon_button_has() {
++        let mut h = rig(json!({ "qat": TOOLBAR }));
++        let pages = |h: &mut Rig| h.state_mut().session.layout().pages.len();
++        let breaks = places(&h, "Breaks")[0];
++        assert!(breaks.top() < 40.0 && breaks.width() < 60.0, "in the title bar, its icon alone: {breaks:?}");
++        click(&mut h, breaks.center());
++        assert_eq!(pages(&mut h), 1, "a click breaks nothing yet");
++        assert!(places(&h, "Remove from Quick Access").is_empty(), "a left click opens its own menu alone");
++        for row in ["Column", "Continuous", "Odd Page"] {
++            assert!(!places(&h, row).is_empty(), "the menu has {row}");
++        }
++        let next = places(&h, "Next Page")[0].center();
++        click(&mut h, next);
++        crate::test_harness::frames(&mut h, 20);
++        assert_eq!(pages(&mut h), 2, "the section break it was asked for");
++
++        // A right click offers to take it off the toolbar.
++        for pressed in [true, false] {
++            h.event(Event::PointerButton { pos: breaks.center(), button: PointerButton::Secondary, pressed, modifiers: Default::default() });
++            crate::test_harness::frames(&mut h, 1);
++        }
++        crate::test_harness::frames(&mut h, 12);
++        assert!(!places(&h, "Remove from Quick Access").is_empty() && places(&h, "Odd Page").is_empty());
++        h.key_press(egui::Key::Escape);
++        crate::test_harness::frames(&mut h, 12);
++
++        // Bullets acts on its icon and opens its library from its arrow.
++        let bullets = places(&h, "Bullets")[0];
++        click(&mut h, bullets.left_center() + vec2(8.0, 0.0));
++        let numbered = |h: &Rig| h.state().session.doc.para_at(&h.state().session.sel.focus).unwrap().props.numbering.is_some();
++        assert!(numbered(&h));
++        click(&mut h, bullets.right_center() - vec2(4.0, 0.0));
++        assert!(!places(&h, "Bullet Library").is_empty() && !places(&h, "Define New Bullet").is_empty());
++        h.key_press(egui::Key::Escape);
++        crate::test_harness::frames(&mut h, 12);
++
++        let table = places(&h, "Insert Table").into_iter().chain(places(&h, "Table")).find(|r| r.top() < 40.0).unwrap();
++        click(&mut h, table.center());
++        assert!(!places(&h, "Draw Table").is_empty() && h.state().session.sel.focus.path.cell().is_none(), "the size grid, and no table yet");
++    }
++
++    #[test]
++    fn a_custom_tab_shows_whole_built_in_groups_and_the_ribbons_own_controls() {
++        let mut h = rig(json!({"tabs": [
++            {"name": "Text", "custom": true, "groups": [
++                {"name": "Font", "commands": ["format.font", "format.size", "format.textEffects", "format.superscript"]},
++                {"name": "Symbols", "commands": ["group:Insert/Symbols"]},
++            ]},
++            {"name": "Paragraph", "custom": true, "groups": [
++                {"name": "Layout", "commands": ["group:Layout/layout.paragraph"]},
++                {"name": "Arrange", "commands": ["group:Layout/layout.arrange"]},
++                {"name": "Styles", "commands": ["group:Home/styles"]},
++                {"name": "Page", "commands": ["group:Insert/Header & Footer"]},
++            ]},
++            {"name": "Home", "hidden": true},
++        ]}));
++        assert_eq!(h.state().ui.tab, "Text", "the first tab there is");
++        for name in ["Font Size", "Text Effects", "Superscript", "Equation", "Symbol"] {
++            assert!(!places(&h, name).is_empty(), "Text shows {name}");
++        }
++        assert!(places(&h, "Text Box").is_empty(), "and nothing else of Insert");
++        h.state_mut().ui.tab = "Paragraph".into();
++        crate::test_harness::frames(&mut h, 30);
++        for name in ["Before", "Position", "Heading 1", "Footer"] {
++            assert!(!places(&h, name).is_empty(), "Paragraph shows {name}");
++        }
++        assert!(places(&h, "Margins").is_empty() && places(&h, "Bold").is_empty());
++
++        // The arrows of a measurement box step it.
++        let before = places(&h, "Before").into_iter().find(|r| r.width() > 30.0 && r.height() > 14.0).unwrap();
++        let up = h.query_all_by_role(egui::accesskit::Role::SpinButton).map(|n| n.rect()).find(|r| r.intersects(before)).unwrap_or(before);
++        let space = |h: &Rig| wordcraft_engine::cmd::para::selection_para(&h.state().session).space_before;
++        let was = space(&h);
++        click(&mut h, up.right_center() + vec2(-5.0, -5.0));
++        assert_eq!(space(&h), was + 6.0, "{up:?}");
++    }
++}
+diff --git a/crates/ui-egui/src/ribbon/shape.rs b/crates/ui-egui/src/ribbon/shape.rs
+index 3160a14ce9a86dd8b4b5d6021e1b9e5ac538c125..6ced8e810f0c4b8ee5d94ea31c651a0361de39a4 100644
+--- a/crates/ui-egui/src/ribbon/shape.rs
++++ b/crates/ui-egui/src/ribbon/shape.rs
+@@ -1,6 +1,6 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{ColumnWidth, IconId};
+ use craft::draw::ui::gradient::GradientSwatch;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
+ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::display::Divider;
+diff --git a/crates/ui-egui/src/ribbon/table.rs b/crates/ui-egui/src/ribbon/table.rs
+index 4ee52b6e4d0ca243d4865bd8f27787be40950140..85b9300772fe6634baecc388b1500e766c25216b 100644
+--- a/crates/ui-egui/src/ribbon/table.rs
++++ b/crates/ui-egui/src/ribbon/table.rs
+@@ -1,6 +1,6 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow};
+ use craft::behavior::{Codec, ColumnWidth, EditEvent, EditEvents, IconId, Mixed, NumberCodec};
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::theme::ControlSize;
+ use craft::ui::buttons::{Arrangement, Button, IconButton, ToggleButton};
+ use craft::ui::choice::Checkbox;
+@@ -11,7 +11,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
+ use craft::ui::menu::MenuItem;
+ use craft::ui::runtime::env::{Env, LengthUnits};
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ 
+ use super::common::menu_button;
+ use super::{Ui, WordApp, json};
+@@ -158,6 +158,8 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
+         let scale = env_units.length_scale(units).unwrap_or(1.0);
+         let codec = NumberCodec::new(env_units.length_reader(units), 2).fixed();
+         let out = NumberField::length(label, Bind::given(Some(f64::from(value))), units)
++            .step_arrows(StepArrows::Trailing)
++            .step(super::common::length_step(app))
+             .range(CELL_SIZE_RANGE)
+             .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
+             .codec(codec.clone())
+diff --git a/crates/ui-egui/src/ribbon/tests.rs b/crates/ui-egui/src/ribbon/tests.rs
+index 0cbf569c0a52d3acdaf2b6486dd3fdc8bb0101e0..bf78be0f0c0d945e40f4c1881020a52be744bc79 100644
+--- a/crates/ui-egui/src/ribbon/tests.rs
++++ b/crates/ui-egui/src/ribbon/tests.rs
+@@ -866,6 +866,8 @@ fn picture_width_typed_in_pixels_keeps_the_proportions() {
+     // Esc throws a typed size away.
+     let undo_before = h.state().session.undo_depth();
+     h.get_by_role_and_label(Role::SpinButton, "W:").click();
++    // With the step arrows the middle of the field is its number, where a second click only places the caret.
++    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+     crate::test_harness::frames(&mut h, 2);
+     h.get_by_role_and_label(Role::SpinButton, "W:").type_text("500 px");
+     h.key_press(egui::Key::Escape);
+diff --git a/crates/ui-egui/src/ribbon/view.rs b/crates/ui-egui/src/ribbon/view.rs
+index 0b8808e98fd1b55e91f0c4b81d6a3060060408cf..a7b1a43cc56b077724783c233a3e5f88179ae5e0 100644
+--- a/crates/ui-egui/src/ribbon/view.rs
++++ b/crates/ui-egui/src/ribbon/view.rs
+@@ -1,6 +1,6 @@
++use crate::ribbon::common::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+-use craft::menu::ribbon::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+ use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
+ use craft::ui::choice::Checkbox;
+ use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
+@@ -143,7 +143,8 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             .icon(IconId::new("arrangeAll"))
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+-        Button::command(CommandRef::new("view.split"))
++        ToggleButton::command(CommandRef::new("view.split"))
++            .selected(app.chrome.split.is_on())
+             .label(tl!("Split").to_string())
+             .icon(IconId::new("wordcraft.split"))
+             .arrangement(Arrangement::Stacked)
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 7ab6df270a7cb6b3c78b915cc4944bf31580c7ee..869dbdc61a07ba1ed83cb118d958a08b8be8934a 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -280,6 +280,7 @@ impl WordApp {
+             nav_pane: _,
+             ruler: _,
+             show_discord: _,
++            show_share: _,
+             author: _,
+             language: _,
+             editing: _,

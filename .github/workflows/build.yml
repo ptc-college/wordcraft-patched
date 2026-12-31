@@ -1,4 +1,4 @@
-# Builds WordCraft for Windows on ARM with the changes in patches/ whenever WordCraft has a new release.
+# Builds WordCraft for Windows (ARM and x64) with the changes in patches/ whenever WordCraft has a new release.
 name: Build patched WordCraft
 
 on:
@@ -91,16 +91,27 @@ jobs:
         working-directory: wordcraft
         run: |
           set -o pipefail
-          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: ruler_visibility 2>&1 | tee /tmp/test.log
+          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: dialogs::find split:: refit:: ruler_visibility 2>&1 | tee /tmp/test.log
           grep -q 'ribbon::peek::tests::.* ok' /tmp/test.log
           grep -q 'dragging_a_heading_with_the_pointer.* ok' /tmp/test.log
           grep -q 'navigation_search_arrow.* ok' /tmp/test.log
-          cargo test --locked -p wordcraft-engine --lib -- outline_move
+          grep -q 'canvas::split::tests::.* ok' /tmp/test.log
+          grep -q 'ribbon::rich::tests::.* ok' /tmp/test.log
+          grep -q 'ribbon::change::tests::.* ok' /tmp/test.log
+          cargo test --locked -p wordcraft-engine --lib -- outline_move find_format
 
   build:
-    name: Build the ARM64 installer
+    name: Build the ${{ matrix.arch }} installer
     needs: [check, test]
-    runs-on: windows-11-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm, about: latest.json }
+          - { arch: x64, target: x86_64-pc-windows-msvc, runner: windows-latest, about: latest-x64.json }
+    runs-on: ${{ matrix.runner }}
+    # The ARM build is the one in use: it is published even when the other fails.
+    continue-on-error: ${{ matrix.arch == 'x64' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,7 +150,7 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: stable
-          targets: aarch64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - name: Install WiX
         shell: pwsh
         run: |
@@ -152,25 +163,27 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
           CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
           CRAFT_I18N_REQUIRED: "1"
-        run: ./packaging/windows/package.ps1 -Arch arm64
+        run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }}
       - name: Describe the build for the patcher
         shell: pwsh
         env:
           VERSION: ${{ needs.check.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          ABOUT: ${{ matrix.about }}
         run: |
-          $msi = "wordcraft-$env:VERSION-windows-arm64.msi"
+          $msi = "wordcraft-$env:VERSION-windows-$env:ARCH.msi"
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item "dist/release/$msi" out
           [ordered]@{
             version   = $env:VERSION
             msi       = $msi
             msiSha256 = (Get-FileHash "out/$msi" -Algorithm SHA256).Hash.ToLowerInvariant()
-            exeSha256 = (Get-FileHash "target/windows-package/arm64/wordcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM out/latest.json
-          Get-Content out/latest.json
+            exeSha256 = (Get-FileHash "target/windows-package/$env:ARCH/wordcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM "out/$env:ABOUT"
+          Get-Content "out/$env:ABOUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: installer
+          name: installer-${{ matrix.arch }}
           path: out/*
           if-no-files-found: error
 
@@ -183,13 +196,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: installer
+          pattern: installer-*
+          merge-multiple: true
           path: out
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.version }}
-          NOTES: Unofficial build of WordCraft (https://github.com/storytold/wordcraft) for Windows on ARM, with the changes listed in the README. Not made or supported by the ArtCraft team. Unsigned.
+          NOTES: Unofficial build of WordCraft (https://github.com/storytold/wordcraft) for Windows (ARM64 and x64), with the changes listed in the README. Not made or supported by the ArtCraft team. Unsigned.
         run: |
           set -euo pipefail
           if gh release view "v$VERSION" >/dev/null 2>&1; then

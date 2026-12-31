@@ -1,6 +1,6 @@
 # WordCraft, patched
 
-An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM, with these changes:
+An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM and x64, with these changes:
 
 - **One title bar.** WordCraft's own bar is the title bar, with the window buttons at its right, in place of a second bar under the Windows one.
 - **A ribbon that opens from its tabs.** While the ribbon is collapsed (Ctrl+F1), a click on a tab opens it over the page. A click anywhere else, Escape, typing, or the same tab again closes it. A double click on a tab keeps it open.
@@ -8,6 +8,14 @@ An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for W
 - **Headings move in the Navigation pane.** Drag a heading to a new place and its text and sub-headings go with it.
 - **Toolbar buttons have icons.** Commands that were blank on the Quick Access Toolbar show an icon.
 - **Search options.** An arrow beside the Navigation pane's search box opens Search Options, Advanced Search, Replace and Go To.
+- **It fills the screen.** Closed maximized, it opens maximized without a strip left over.
+- **Menus on the Quick Access Toolbar.** Breaks, Table, Bullets, Multilevel List and other drop-downs open the same menu there as on the ribbon.
+- **Up and down arrows** on the ribbon's measurement boxes.
+- **Find by Formatting.** Style, font, size, bold, italic, underline and alignment, from Advanced Find or the search arrow.
+- **Split** shows the document in two views, each with its own scrolling.
+- **Right-click on the ribbon** for Show Tabs, Always Show Ribbon and the two Customize dialogs.
+- **The Share button** can be turned off in Options.
+- **Custom tabs** can hold whole built-in groups and the ribbon's own drop-downs, and the patcher can hand WordCraft a ribbon layout.
 
 WordCraft is made by the ArtCraft team, who neither make nor support this build. It is not signed.
 
@@ -25,6 +33,7 @@ If the changes no longer fit a new version, nothing is published, an issue here 
 - `patches/toolbar-icons.patch`: the toolbar icons, starting from batistalucasv's [pull request 11949](https://github.com/storytold/wordcraft/pull/11949)
 - `patches/move-headings.patch`: moving headings, by Thân Minh Nghĩa ([pull request 6404](https://github.com/storytold/wordcraft/pull/6404))
 - `patches/search-options.patch`: the search arrow
+- `patches/menus-split-and-tabs.patch`: the changes from "It fills the screen" on
 - `apply.sh`: adds them to the WordCraft source
 - `.github/workflows/build.yml`: the automatic build
 - `patcher/`: the source of WordCraft Patcher
