@@ -87,18 +87,25 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: stable
+      - name: Arrows in the library's dialogs
+        continue-on-error: true
+        working-directory: wordcraft
+        run: bash ../mods/dialog-arrows.sh
       - name: Test the changes
         working-directory: wordcraft
         run: |
           set -o pipefail
-          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: dialogs::find split:: refit:: ruler_visibility 2>&1 | tee /tmp/test.log
+          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: dialogs::find split:: refit:: ruler_visibility touch_scroll:: text_drag:: dialogs_insert:: 2>&1 | tee /tmp/test.log
           grep -q 'ribbon::peek::tests::.* ok' /tmp/test.log
           grep -q 'dragging_a_heading_with_the_pointer.* ok' /tmp/test.log
           grep -q 'navigation_search_arrow.* ok' /tmp/test.log
           grep -q 'canvas::split::tests::.* ok' /tmp/test.log
           grep -q 'ribbon::rich::tests::.* ok' /tmp/test.log
           grep -q 'ribbon::change::tests::.* ok' /tmp/test.log
-          cargo test --locked -p wordcraft-engine --lib -- outline_move find_format
+          grep -q 'touch_scroll::tests::.* ok' /tmp/test.log
+          grep -q 'canvas::text_drag::tests::.* ok' /tmp/test.log
+          grep -q 'panes::reviewing::tests::.* ok' /tmp/test.log
+          cargo test --locked -p wordcraft-engine --lib -- outline_move find_format drag_text convert keymap
 
   build:
     name: Build the ${{ matrix.arch }} installer
@@ -151,6 +158,10 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+      - name: Arrows in the library's dialogs
+        continue-on-error: true
+        shell: bash
+        run: bash mods/dialog-arrows.sh
       - name: Install WiX
         shell: pwsh
         run: |

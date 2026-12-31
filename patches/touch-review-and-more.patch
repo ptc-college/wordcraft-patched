@@ -1,0 +1,3187 @@
+diff --git a/apps/wordcraft/src/main.rs b/apps/wordcraft/src/main.rs
+index 1533a76..5a54e76 100644
+--- a/apps/wordcraft/src/main.rs
++++ b/apps/wordcraft/src/main.rs
+@@ -854,6 +854,7 @@ fn main() -> eframe::Result {
+     if report.has_problems() {
+         log::warn!("preferences: {report:?}");
+     }
++    let opens_maximized = placement.get(wordcraft_ui_egui::MAIN_WINDOW).is_some_and(|place| place.maximized);
+     let placement = Arc::new(Mutex::new(placement));
+     #[cfg(all(unix, not(target_os = "macos")))]
+     let x11 = {
+@@ -963,6 +964,7 @@ fn main() -> eframe::Result {
+             spec = spec.windowless_root();
+         }
+         // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
++        wordcraft_ui_egui::touch_scroll::install(&ctx);
+         embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
+         // The system region picks the new document's paper, the units and the decimal
+         // separator (#838).
+@@ -986,6 +988,7 @@ fn main() -> eframe::Result {
+             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+         }
+         let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
++        app.opens_maximized(opens_maximized);
+         // A ribbon the patcher left for this start.
+         if prefs::enabled()
+             && let Some(dir) = wordcraft_control_key::settings_dir()
+diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
+index 96ae2f0..ee53c21 100644
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -10,6 +10,7 @@ pub mod connectors;
+ pub mod controls;
+ pub mod defaults;
+ pub mod design;
++pub mod drag_text;
+ pub mod draw;
+ pub mod edit;
+ pub mod equation;
+@@ -69,6 +70,7 @@ pub fn registry() -> Registry {
+     v.extend(caret::specs());
+     v.extend(column::specs());
+     v.extend(edit::specs());
++    v.extend(drag_text::specs());
+     v.extend(paste::specs());
+     v.extend(format::specs());
+     v.extend(font::specs());
+diff --git a/crates/engine/src/cmd/drag_text.rs b/crates/engine/src/cmd/drag_text.rs
+new file mode 100644
+index 0000000..b6da969
+--- /dev/null
++++ b/crates/engine/src/cmd/drag_text.rs
+@@ -0,0 +1,190 @@
++//! Dragging the selected text to another place: `edit.moveText`, one undo step, the clipboard left alone.
++
++use serde_json::Value;
++use wordcraft_doc::{Pos, StoryRef};
++
++use super::{parse_pos, sel_result};
++use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
++
++pub fn specs() -> Vec<CommandSpec> {
++    vec![
++        CommandSpec::new("edit.moveText", "Move Text", "Editing", move_text)
++            .params(r#"{"to": {"block": n, "off": n} (where the selected text goes), "copy"?: bool (leave the original too)}"#)
++            .when(movable),
++    ]
++}
++
++/// Why the selection can't be dragged. Table cells and column blocks aren't one run of text.
++fn movable(s: &Session) -> Option<&'static str> {
++    if s.sel.is_collapsed() {
++        Some("nothing is selected")
++    } else if s.column.is_some() || s.cell_range().is_some() {
++        Some("select ordinary text")
++    } else if s.math.is_some() {
++        Some("leave the equation first")
++    } else {
++        None
++    }
++}
++
++/// A place counted from the end of its story, which an edit wholly before it leaves true.
++struct FromEnd {
++    story: StoryRef,
++    paras: usize,
++    bytes: usize,
++}
++
++impl FromEnd {
++    fn of(s: &Session, at: &Pos) -> Option<FromEnd> {
++        let paths = s.doc.para_paths(at.story);
++        let n = paths.iter().position(|path| *path == at.path)?;
++        let len = s.doc.para_at(at)?.text.len();
++        Some(FromEnd { story: at.story, paras: paths.len() - n, bytes: len.saturating_sub(at.off) })
++    }
++
++    fn pos(&self, s: &Session) -> Option<Pos> {
++        let paths = s.doc.para_paths(self.story);
++        let path = paths.get(paths.len().checked_sub(self.paras)?)?.clone();
++        let mut at = Pos { story: self.story, path, off: 0 };
++        at.off = s.doc.para_at(&at)?.text.len().saturating_sub(self.bytes);
++        Some(s.doc.clamp(&at))
++    }
++}
++
++fn move_text(s: &mut Session, v: &Value) -> CmdResult {
++    let to = v.get("to").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `to`".into()))?;
++    let to = s.doc.clamp(&to);
++    let copy = p::bool(v, "copy") == Some(true);
++    let (a, b) = s.sel.ordered();
++    let same_story = to.story == a.story;
++    // Dropped on itself: nothing moves.
++    if same_story && ((a < to && to < b) || (!copy && (to == a || to == b))) {
++        return sel_result(s);
++    }
++    let gone = || CmdError::Failed("the text can't go there".into());
++    let mut frag = s.doc.copy_range(&a, &b);
++    if frag.blocks.is_empty() {
++        return Err(CmdError::Disabled("edit.moveText: this selection can't be moved".into()));
++    }
++    s.pending_move = None;
++    let at = if copy {
++        s.remap_pasted_radio_forms(&mut frag)?;
++        to
++    } else {
++        // Moved within its document, a text box keeps its links.
++        frag.source = Some(s.document_id());
++        let after = (same_story && to >= b).then(|| FromEnd::of(s, &to).ok_or_else(gone)).transpose()?;
++        // Under Track Changes the two ends become a move, as Cut and Paste make one: that goes by the clipboard's
++        // text, which is lent for the deletion.
++        let clipboard = std::mem::replace(&mut s.clipboard_text, frag.plain_text());
++        let cut = super::moves::cut_tracked(s);
++        s.clipboard_text = clipboard;
++        if !cut? {
++            super::delete_selection_effect(s)?;
++        }
++        super::controls::restore_placeholder(s)?;
++        match after {
++            Some(place) => place.pos(s).ok_or_else(gone)?,
++            None => s.doc.clamp(&to),
++        }
++    };
++    // The text before the drop is left alone, so the moved text starts where it was dropped.
++    s.sel = Selection::caret(at.clone());
++    super::paste::insert_as_is(s, frag)?;
++    s.sel = Selection { anchor: at, focus: s.sel.focus.clone() };
++    sel_result(s)
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::{Value, json};
++    use wordcraft_doc::{Document, StoryRef};
++
++    use crate::Session;
++
++    fn with(paras: &[&str]) -> Session {
++        let mut s = Session::new(Document::new());
++        for (n, text) in paras.iter().enumerate() {
++            if n > 0 {
++                s.run("text.newParagraph", &json!({})).unwrap();
++            }
++            s.run("text.insert", &json!({ "text": text })).unwrap();
++        }
++        s
++    }
++
++    fn body(s: &Session) -> String {
++        s.doc.plain_text(StoryRef::Body).trim_end_matches('\n').to_string()
++    }
++
++    fn pick(s: &mut Session, a: (usize, usize), b: (usize, usize)) {
++        s.run("select.range", &json!({"anchor": {"block": a.0, "off": a.1}, "focus": {"block": b.0, "off": b.1}})).unwrap();
++    }
++
++    fn drop_at(s: &mut Session, to: (usize, usize), copy: bool) -> Value {
++        s.run("edit.moveText", &json!({"to": {"block": to.0, "off": to.1}, "copy": copy})).unwrap()
++    }
++
++    fn picked(s: &Session) -> String {
++        let (a, b) = s.sel.ordered();
++        s.doc.copy_range(&a, &b).plain_text()
++    }
++
++    #[test]
++    fn text_moves_forward_and_back_in_one_undo_step_and_stays_selected() {
++        let mut s = with(&["one two three", "four five"]);
++        s.clipboard_text = "kept".into();
++        pick(&mut s, (0, 0), (0, 4));
++        drop_at(&mut s, (0, 8), false);
++        assert_eq!(body(&s), "two one three\nfour five");
++        assert_eq!(picked(&s), "one ");
++        assert_eq!(s.clipboard_text, "kept");
++        s.run("edit.undo", &json!({})).unwrap();
++        assert_eq!(body(&s), "one two three\nfour five");
++        // To a later paragraph, then back to an earlier one.
++        pick(&mut s, (0, 4), (0, 8));
++        drop_at(&mut s, (1, 5), false);
++        assert_eq!(body(&s), "one three\nfour two five");
++        assert_eq!(picked(&s), "two ");
++        drop_at(&mut s, (0, 0), false);
++        assert_eq!(body(&s), "two one three\nfour five");
++    }
++
++    #[test]
++    fn whole_paragraphs_move_past_later_ones_and_a_copy_leaves_the_original() {
++        let mut s = with(&["one", "two", "three", "four"]);
++        pick(&mut s, (0, 0), (2, 0));
++        drop_at(&mut s, (3, 0), false);
++        assert_eq!(body(&s), "Three\nOne\nTwo\nfour");
++        let mut s = with(&["one two"]);
++        pick(&mut s, (0, 0), (0, 3));
++        drop_at(&mut s, (0, 7), true);
++        assert_eq!(body(&s), "one twoone");
++    }
++
++    #[test]
++    fn accents_survive_and_a_drop_on_the_selection_changes_nothing() {
++        let mut s = with(&["éa öb ç"]);
++        pick(&mut s, (0, 0), (0, 4));
++        let undo = s.undo_depth();
++        for off in [0, 2, 4] {
++            drop_at(&mut s, (0, off), false);
++        }
++        assert_eq!((body(&s).as_str(), s.undo_depth()), ("éa öb ç", undo));
++        drop_at(&mut s, (0, 8), false);
++        assert_eq!(body(&s), "öb éa ç");
++    }
++
++    #[test]
++    fn under_track_changes_a_moved_paragraph_is_a_tracked_move() {
++        let mut s = with(&["one", "two", "three"]);
++        s.run("review.trackChanges", &json!({"value": true})).unwrap();
++        pick(&mut s, (0, 0), (1, 0));
++        drop_at(&mut s, (2, 0), false);
++        let kinds: Vec<String> =
++            s.run("review.changes", &json!({})).unwrap().as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
++        assert!(kinds.contains(&"moveFrom".into()) && kinds.contains(&"moveTo".into()), "{kinds:?}");
++        s.run("review.rejectAll", &json!({})).unwrap();
++        assert_eq!(body(&s), "One\nTwo\nthree");
++    }
++}
+diff --git a/crates/engine/src/cmd/format.rs b/crates/engine/src/cmd/format.rs
+index ba1894b..6af8ce5 100644
+--- a/crates/engine/src/cmd/format.rs
++++ b/crates/engine/src/cmd/format.rs
+@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
+         .params(r#"{"color": "RRGGBB" | null}"#),
+         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
+             .key("Shift+F3")
+-            .params(r#"{"mode"?: "sentence|lower|upper|title|toggle"}"#),
++            .params(r#"{"mode"?: "sentence|lower|upper|title|proper|toggle"}"#),
+         CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", clear),
+         // Word's Ctrl+Space; ⌘Space is Spotlight, so Word for Mac uses ⌃Space.
+         CommandSpec::new("format.resetChar", "Reset Character Formatting", "Home › Font", reset_char).key(super::mac_or("Ctrl+Space", "Mod+Space")),
+@@ -633,7 +633,7 @@ fn highlight(s: &mut Session, v: &Value) -> CmdResult {
+     Ok(result)
+ }
+ 
+-/// `format.changeCase`: `mode` (lower, upper, title, sentence, toggle), or Shift+F3's cycle
++/// `format.changeCase`: `mode` (lower, upper, title, proper, sentence, toggle), or Shift+F3's cycle
+ /// without one. Works on the selection, the word at the caret, or a selected text box's text.
+ fn change_case(s: &mut Session, v: &Value) -> CmdResult {
+     let (a, b) = match selected_text_box(s) {
+@@ -882,6 +882,10 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
+             c.to_lowercase().collect()
+         }
+     };
++    if mode == "proper" {
++        let upper = |i: usize, c: char| upper_char(c, turkic.get(i).copied().unwrap_or(false));
++        return proper_title(&chars, upper, lower);
++    }
+     // Title case capitalises the first word of any selection; sentence case only at a paragraph start.
+     let mut up = mode == "title" || para_start;
+     let mut out = Vec::with_capacity(chars.len());
+@@ -906,6 +910,103 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
+     out
+ }
+ 
++/// The words Proper Title Case keeps small inside a title: articles, coordinating conjunctions and prepositions
++/// (whatever their length, as the Chicago and SBL styles have them).
++const SMALL_WORDS: [&str; 51] = [
++    "a",
++    "an",
++    "the",
++    "and",
++    "but",
++    "or",
++    "nor",
++    "for",
++    "about",
++    "above",
++    "across",
++    "after",
++    "against",
++    "along",
++    "among",
++    "around",
++    "as",
++    "at",
++    "before",
++    "behind",
++    "below",
++    "beneath",
++    "beside",
++    "between",
++    "beyond",
++    "by",
++    "despite",
++    "during",
++    "from",
++    "in",
++    "inside",
++    "into",
++    "near",
++    "of",
++    "on",
++    "onto",
++    "over",
++    "per",
++    "since",
++    "through",
++    "throughout",
++    "to",
++    "toward",
++    "towards",
++    "under",
++    "until",
++    "upon",
++    "via",
++    "with",
++    "within",
++    "without",
++];
++
++/// Proper Title Case: every word capitalised but the [`SMALL_WORDS`], which are small unless they open or close the
++/// title or follow a colon, a dash or the end of a sentence. In mixed text a word with a capital past its first letter
++/// keeps its own capitals (NASA, McDonald); text all in capitals has none worth keeping.
++fn proper_title(chars: &[char], upper: impl Fn(usize, char) -> String, lower: impl Fn(usize, char) -> String) -> Vec<String> {
++    let in_word = |i: usize| {
++        let apostrophe = |c: char| matches!(c, '\'' | '’');
++        chars.get(i).is_some_and(|&c| {
++            c.is_alphanumeric()
++                || wordcraft_doc::math_linear::is_combining(c)
++                || (apostrophe(c) && i > 0 && chars[i - 1].is_alphabetic() && chars.get(i + 1).is_some_and(|n| n.is_alphabetic()))
++        })
++    };
++    let mut words: Vec<std::ops::Range<usize>> = Vec::new();
++    for i in (0..chars.len()).filter(|&i| in_word(i)) {
++        match words.last_mut() {
++            Some(w) if w.end == i => w.end = i + 1,
++            _ => words.push(i..i + 1),
++        }
++    }
++    let shouting = !chars.iter().any(|c| c.is_lowercase());
++    let mut out: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
++    let last = words.len().saturating_sub(1);
++    for (n, w) in words.iter().enumerate() {
++        let letters = &chars[w.clone()];
++        let plain: String = letters.iter().flat_map(|c| c.to_lowercase()).collect();
++        let before = n.checked_sub(1).map_or(0..0, |p| words[p].end..w.start);
++        let opens = n == 0 || chars[before].iter().any(|c| matches!(c, ':' | '.' | '?' | '!' | '–' | '—' | '\n' | '\u{b}'));
++        let small = SMALL_WORDS.contains(&plain.as_str()) && !opens && n != last;
++        if !small && !shouting && letters.iter().skip(1).any(|c| c.is_uppercase()) {
++            continue;
++        }
++        let first = w.clone().find(|&i| chars[i].is_alphanumeric());
++        for i in w.clone() {
++            // A number's letters stay small: 1st, 21st.
++            let capital = !small && Some(i) == first;
++            out[i] = if capital { upper(i, chars[i]) } else { lower(i, chars[i]) };
++        }
++    }
++    out
++}
++
+ /// `format.clear` (Clear All Formatting): direct character formatting off and the paragraphs back
+ /// to Normal, for the selection or a selected text box's text; at a caret, for what's typed next.
+ fn clear(s: &mut Session, _: &Value) -> CmdResult {
+@@ -1191,6 +1292,16 @@ mod tests {
+         assert_eq!(convert("Hello", "toggle", true), "hELLO");
+         assert_eq!(convert("straße", "upper", true), "STRASSE");
+         assert_eq!(convert("hello world", "title", false), "Hello World");
++        for (typed, proper) in [
++            ("the lord of the rings", "The Lord of the Rings"),
++            ("A HISTORY OF THE CHURCH: AN INTRODUCTION", "A History of the Church: An Introduction"),
++            ("What Are We Waiting For", "What Are We Waiting For"),
++            ("NASA and the McDonald report", "NASA and the McDonald Report"),
++            ("“in the beginning” – a self-guided study in God's word", "“In the Beginning” – A Self-Guided Study in God's Word"),
++            ("the 21st century", "The 21st Century"),
++        ] {
++            assert_eq!(convert(typed, "proper", false), proper);
++        }
+         assert_eq!(convert("ΣΟΦΟΣ ΟΔΟΣ", "lower", true), "σοφος οδος");
+     }
+ 
+diff --git a/crates/engine/src/cmd/review/changes.rs b/crates/engine/src/cmd/review/changes.rs
+index 64c164a..a004790 100644
+--- a/crates/engine/src/cmd/review/changes.rs
++++ b/crates/engine/src/cmd/review/changes.rs
+@@ -1399,6 +1399,7 @@ pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
+                     "kind": c.kind, "start": pos_json(&c.a), "end": pos_json(&c.b),
+                     "text": s.doc.copy_range(&c.a, &c.b).plain_text(),
+                     "author": rev.map(|r| r.author.clone()), "date": rev.map(|r| r.instant().to_string()),
++                    "rev": c.rev,
+                 });
+                 if c.kind == "format" {
+                     v["description"] = json!(fmt_revisions::describe(&c.props));
+diff --git a/crates/engine/src/keymap.rs b/crates/engine/src/keymap.rs
+index 38a2f91..a05dd18 100644
+--- a/crates/engine/src/keymap.rs
++++ b/crates/engine/src/keymap.rs
+@@ -26,10 +26,29 @@ fn pieces(spec: &CommandSpec) -> impl Iterator<Item = &'static str> {
+     spec.shortcut.split(" / ").filter(|piece| !piece.is_empty())
+ }
+ 
++/// The command a symbol's own shortcut runs: `insert.symbol` with the character and its font.
++pub const INSERT_SYMBOL: &str = "insert.symbol";
++
++/// `insert.symbol` for `params` as a command of its own, named after its character; `None` without one.
++pub fn symbol_def(params: &Value) -> Option<CommandDef> {
++    let ch = params.get("char").and_then(Value::as_str).filter(|c| !c.is_empty())?;
++    let font = params.get("font").and_then(Value::as_str).filter(|f| !f.is_empty());
++    let label = font.map_or_else(|| format!("Symbol: {ch}"), |f| format!("Symbol: {ch} ({f})"));
++    let command = CommandRef::with_params(INSERT_SYMBOL, params.clone());
++    Some(CommandDef::new(command, label, Scope::app()).with_path(vec!["Insert".into(), "Symbols".into()]))
++}
++
++/// The commands of the symbols the user gave a shortcut (Insert › Symbol › Shortcut Key…): no registry lists them, so
++/// the overrides that hold their keys are what names them.
++pub fn symbol_defs(overrides: &Overrides) -> Vec<CommandDef> {
++    let commands = overrides.iter().filter(|(key, _)| key.starts_with("insert.symbol {")).filter_map(|(key, _)| CommandRef::parse_key(key));
++    commands.filter_map(|command| symbol_def(&command.params)).collect()
++}
++
+ /// The keymap of every engine command with its registry keys, under `overrides`. Off macOS,
+ /// Alt+Q is the interface's command search key, so it never reaches an engine command.
+ pub(crate) fn registry_keymap(reg: &Registry, overrides: &Overrides) -> Keymap {
+-    let catalog: Vec<CommandDef> = reg
++    let mut catalog: Vec<CommandDef> = reg
+         .all()
+         .iter()
+         .map(|spec| {
+@@ -38,6 +57,7 @@ pub(crate) fn registry_keymap(reg: &Registry, overrides: &Overrides) -> Keymap {
+                 .fold(CommandDef::new(CommandRef::new(spec.id), spec.label, Scope::app()), CommandDef::with_default)
+         })
+         .collect();
++    catalog.extend(symbol_defs(overrides));
+     let platform = Platform::current();
+     let reserved: Vec<Chord> = if platform == Platform::Mac { Vec::new() } else { Chord::parse("Alt+Q").ok().into_iter().collect() };
+     Keymap::new(catalog, Scopes::new(), platform).with_reserved(reserved).with_overrides(overrides.clone())
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index d295e83..89ff6c1 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -112,6 +112,8 @@ impl WordApp {
+             command_catalog: None,
+             command_catalog_mac: cfg!(target_os = "macos"),
+             command_catalog_lang: "",
++            command_catalog_symbols: Vec::new(),
++            symbol_key_target: None,
+             key_overrides: Default::default(),
+             command_states: Default::default(),
+             command_states_cache: None,
+@@ -363,12 +365,16 @@ impl WordApp {
+ 
+     /// [`WordApp::logic`] inside the frame's roots, if any.
+     fn frame_logic(&mut self, ctx: &egui::Context) {
+-        refit::run(&mut self.chrome.refit, ctx);
+         let lang = i18n::Lang::from_pref(&self.ui.language);
+         if self.ctx.is_none() {
+             theme::set_dark_text_curve(ctx);
+             self.ctx = Some(ctx.clone());
+         }
++        #[cfg(not(target_arch = "wasm32"))]
++        let point = self.ui.touchpad_scroll_speed.touchpad_factor();
++        #[cfg(target_arch = "wasm32")]
++        let point = self.ui.scroll_speed.wheel_factor();
++        crate::touch_scroll::settings(ctx, point, self.animations_on());
+         updates_ui::tick(self, ctx);
+         crate::language_packs::tick(self);
+         // PDFs and prints show a page reference or a REF to a missing bookmark in the
+diff --git a/crates/ui-egui/src/app/command_board.rs b/crates/ui-egui/src/app/command_board.rs
+index d25d769..13bf10d 100644
+--- a/crates/ui-egui/src/app/command_board.rs
++++ b/crates/ui-egui/src/app/command_board.rs
+@@ -223,7 +223,21 @@ impl WordApp {
+         // the command search show them, so the catalog is rebuilt when the language changes.
+         let lang = crate::i18n::current().code();
+         let lang_changed = std::mem::replace(&mut self.command_catalog_lang, lang) != lang;
+-        if os_changed || lang_changed || !self.command_catalog.as_ref().is_some_and(|(built_from, _)| Arc::ptr_eq(built_from, &registry)) {
++        // So are the symbols with a shortcut of their own, and the one being given one.
++        let overrides = self.overrides();
++        let mut symbols = wordcraft_engine::keymap::symbol_defs(&overrides);
++        if let Some(def) = self.symbol_key_target.as_ref().and_then(wordcraft_engine::keymap::symbol_def)
++            && !symbols.iter().any(|d| d.command == def.command)
++        {
++            symbols.push(def);
++        }
++        let symbol_keys: Vec<String> = symbols.iter().map(|d| d.command.key()).collect();
++        let symbols_changed = std::mem::replace(&mut self.command_catalog_symbols, symbol_keys.clone()) != symbol_keys;
++        if os_changed
++            || lang_changed
++            || symbols_changed
++            || !self.command_catalog.as_ref().is_some_and(|(built_from, _)| Arc::ptr_eq(built_from, &registry))
++        {
+             let generation = self.command_catalog.as_ref().map_or(0, |(_, catalog)| catalog.generation().wrapping_add(1));
+             let mut seen = HashSet::new();
+             let mut defs = Vec::with_capacity(registry.all().len() + 3);
+@@ -275,6 +289,7 @@ impl WordApp {
+                     defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()).with_path(path.map(str::to_owned).into()));
+                 }
+             }
++            defs.extend(symbols);
+             // Word's Alt chords (Alt+Q, Alt+F7, Ctrl+Alt+1â€¦) fire while the person types in the page:
+             // plain keys type, and every modified chord is offered to the keymap first.
+             match AppCatalog::new(defs, generation) {
+@@ -437,6 +452,10 @@ impl WordApp {
+                     let _ = self.run(id, json!({}));
+                 }
+                 self.run(id, json!({"sticky": true}))
++            } else if id == "review.changes" && fired.source != FireSource::Automation {
++                // The command lists the changes for an agent; a person's click or key shows them.
++                self.chrome.reviewing.open = !self.chrome.reviewing.open;
++                Ok(json!({"value": self.chrome.reviewing.open}))
+             } else if fired.source == FireSource::Automation {
+                 self.execute(id, params)
+             } else {
+diff --git a/crates/ui-egui/src/app/refit.rs b/crates/ui-egui/src/app/refit.rs
+index 0f77eae..224eb06 100644
+--- a/crates/ui-egui/src/app/refit.rs
++++ b/crates/ui-egui/src/app/refit.rs
+@@ -1,15 +1,17 @@
+-//! A window restored maximized on Windows. It is maximized before its title bar is WordCraft's own, for the frame the
+-//! system drew then, and keeps that size: a strip of the screen stays bare beside it. Restored and maximized once more,
+-//! as a click on its button does, it is measured for the frame it has now.
++//! A window restored maximized on Windows. It is maximized while it is hidden and before its title bar is WordCraft's
++//! own, for the frame the system drew then, and keeps that size: a strip of the screen stays bare beside it. Restored
++//! and maximized once more, as two clicks on its button do, it is measured for the frame it has now.
+ 
+-use egui::{Context, ViewportCommand, ViewportId};
++use craft::host::target::WindowState;
++use craft::ui::runtime::windows::{WindowAction, WindowHost};
++use egui::{Context, ViewportId};
+ 
+-/// Passes the window gets to settle in before it is refitted, and to report itself maximized in.
++/// Passes the window gets to settle in before it is refitted, and to answer what was asked of it in.
+ const SETTLE: u8 = 4;
+ const PATIENCE: u8 = 20;
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub(crate) enum Refit {
++enum Step {
+     #[default]
+     Starting,
+     Pass(u8),
+@@ -17,58 +19,79 @@ pub(crate) enum Refit {
+     Done,
+ }
+ 
++/// The refit of the app's main window.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Refit {
++    /// The window was closed maximized, so it is to be maximized even when it does not report that it is.
++    pub(crate) wanted: bool,
++    step: Step,
++}
++
+ impl Refit {
+-    /// The next state, and what to ask of the window: whether it should be maximized.
+-    fn step(self, maximized: bool) -> (Self, Option<bool>) {
+-        match self {
+-            Refit::Starting => (Refit::Pass(1), None),
+-            Refit::Pass(n) if n >= SETTLE && maximized => (Refit::Restored(0), Some(false)),
+-            Refit::Pass(n) if n >= PATIENCE => (Refit::Done, None),
+-            Refit::Pass(n) => (Refit::Pass(n + 1), None),
+-            Refit::Restored(0) => (Refit::Restored(1), None),
+-            Refit::Restored(_) => (Refit::Done, Some(true)),
+-            Refit::Done => (Refit::Done, None),
+-        }
++    /// Goes to the next step, and says what to ask of the window: whether it should be maximized.
++    fn step(&mut self, maximized: bool) -> Option<bool> {
++        let (next, ask) = match self.step {
++            Step::Starting => (Step::Pass(1), None),
++            Step::Pass(n) if n >= SETTLE && maximized => (Step::Restored(0), Some(false)),
++            Step::Pass(n) if n >= SETTLE && self.wanted => (Step::Done, Some(true)),
++            Step::Pass(n) if n >= PATIENCE => (Step::Done, None),
++            Step::Pass(n) => (Step::Pass(n + 1), None),
++            Step::Restored(n) if n > 0 && (!maximized || n >= PATIENCE) => (Step::Done, Some(true)),
++            Step::Restored(n) => (Step::Restored(n + 1), None),
++            Step::Done => (Step::Done, None),
++        };
++        self.step = next;
++        ask
+     }
+ }
+ 
+-/// Runs the refit of the app's first window, a step in each pass until it is done.
+-pub(super) fn run(state: &mut Refit, ctx: &Context) {
+-    if !cfg!(target_os = "windows") || *state == Refit::Done || ctx.viewport_id() != ViewportId::ROOT {
++/// Runs the refit of the main window, shown in `viewport`, a step in each pass until it is done. The root viewport is
++/// not that window: it has no window of its own on Windows.
++pub(crate) fn run(refit: &mut Refit, ctx: &Context, viewport: ViewportId) {
++    if !cfg!(target_os = "windows") || refit.step == Step::Done {
+         return;
+     }
+-    let (maximized, full) = ctx.input(|i| (i.viewport().maximized == Some(true), i.viewport().fullscreen == Some(true)));
+-    let (next, ask) = if full { (Refit::Done, None) } else { state.step(maximized) };
+-    *state = next;
+-    if let Some(on) = ask {
+-        ctx.send_viewport_cmd(ViewportCommand::Maximized(on));
++    let host = WindowHost::of(ctx);
++    let Some(facts) = host.facts(viewport) else {
++        ctx.request_repaint();
++        return;
++    };
++    match facts.state {
++        // Its own business: full screen or minimized before it settled.
++        WindowState::Fullscreen | WindowState::Minimized => refit.step = Step::Done,
++        state => {
++            if let Some(on) = refit.step(state == WindowState::Maximized) {
++                let _ = host.act(viewport, WindowAction::SetMaximized(on));
++            }
++        }
+     }
+-    if next != Refit::Done {
++    if refit.step != Step::Done {
++        ctx.request_repaint_of(viewport);
+         ctx.request_repaint();
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::Refit;
++    use super::{Refit, Step};
+ 
+-    fn asked(maximized: bool) -> Vec<bool> {
+-        let (mut state, mut window, mut out) = (Refit::default(), maximized, Vec::new());
++    fn asked(maximized: bool, wanted: bool) -> Vec<bool> {
++        let (mut refit, mut window, mut out) = (Refit { wanted, ..Refit::default() }, maximized, Vec::new());
+         for _ in 0..60 {
+-            let (next, ask) = state.step(window);
+-            state = next;
+-            if let Some(on) = ask {
++            if let Some(on) = refit.step(window) {
+                 window = on;
+                 out.push(on);
+             }
+         }
+-        assert_eq!(state, Refit::Done);
++        assert_eq!(refit.step, Step::Done);
+         out
+     }
+ 
+     #[test]
+     fn a_window_that_opens_maximized_is_maximized_afresh_once_and_another_is_left_alone() {
+-        assert_eq!(asked(true), [false, true]);
+-        assert!(asked(false).is_empty());
++        assert_eq!(asked(true, true), [false, true]);
++        assert_eq!(asked(true, false), [false, true]);
++        assert_eq!(asked(false, true), [true], "closed maximized, but it opened at its normal size");
++        assert!(asked(false, false).is_empty());
+     }
+ }
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 281650b..312eb57 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -169,6 +169,7 @@ struct MenuChoice {
+ /// document only the Home, New, Open and Options pages work. Back and Escape close it.
+ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     let ctx = ui.ctx().clone();
++    crate::touch_scroll::area(ui, ui.max_rect());
+     // No document open (#1129): only the pages that open or create one, and Options.
+     let has_document = app.has_document();
+     if !has_document && !works_without_document(&app.ui.backstage_page) {
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index a5032a1..53100a9 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -54,6 +54,7 @@ pub(crate) mod rulers;
+ mod source;
+ pub(crate) mod split;
+ mod story;
++mod text_drag;
+ 
+ pub use balloons::{deselect_balloon, select_balloon};
+ use context_menu::ContextAsk;
+@@ -190,6 +191,8 @@ pub struct CanvasState {
+     pub(crate) read_first_visible: Option<Pos>,
+     /// A text-selection drag is in progress.
+     dragging: bool,
++    /// The selected text is being dragged elsewhere, or is held by a press that may yet do so.
++    text_drag: Option<text_drag::TextDrag>,
+     /// Alt+drag: where the column (block) selection started (page, x, y) and its last end.
+     column_drag: Option<((usize, f32, f32), (usize, f32, f32))>,
+     /// The first press of the current run of presses moved header/footer editing into another
+@@ -355,6 +358,7 @@ impl CanvasState {
+     /// Stop a text-selection drag when the pointer gesture becomes an object drag.
+     pub(crate) fn cancel_text_drag(&mut self) {
+         self.dragging = false;
++        self.text_drag = None;
+         self.column_drag = None;
+         self.unit_drag = None;
+     }
+@@ -502,6 +506,7 @@ impl Default for CanvasState {
+             web_force_reflow: false,
+             read_first_visible: None,
+             dragging: false,
++            text_drag: None,
+             column_drag: None,
+             hf_press_switched: false,
+             unit_drag: None,
+@@ -814,6 +819,9 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
+     }
+ }
+ 
++/// How much of the page view's far edges a finger meant for a scroll bar lands on, in points.
++const SCROLL_BAR_REACH: f32 = 18.0;
++
+ /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
+ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
+     // Page keys reach the page in every tool mode, once per pass, before the host runs.
+@@ -1039,6 +1047,16 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
+                 crate::mini_toolbar::show(app, ui, body);
+             }
+         });
++    // One finger scrolls the page, but draws with a pen. The scroll bars at the far edges keep their own drags.
++    if app.session.view.draw.mode == wordcraft_engine::cmd::draw::DrawMode::Select && app.canvas.table_tool.is_none() && app.canvas.crop.is_none() {
++        let rtl = crate::i18n::current().rtl();
++        let bar = SCROLL_BAR_REACH;
++        let view = Rect::from_min_max(
++            pos2(body_rect.min.x + if rtl { bar } else { 0.0 }, body_rect.min.y),
++            pos2(body_rect.max.x - if rtl { 0.0 } else { bar }, body_rect.max.y - bar),
++        );
++        crate::touch_scroll::area(ui, view);
++    }
+     let caret = caret_after.or(caret);
+     app.canvas.page_keys = source.into_keys();
+     let side = out.spacing.side as f32;
+diff --git a/crates/ui-egui/src/canvas/input.rs b/crates/ui-egui/src/canvas/input.rs
+index e531760..90eae6b 100644
+--- a/crates/ui-egui/src/canvas/input.rs
++++ b/crates/ui-egui/src/canvas/input.rs
+@@ -48,7 +48,7 @@ pub(crate) fn release_document_selection(app: &mut WordApp) {
+ impl CanvasState {
+     /// True while a mouse drag-select is in progress (the mini toolbar waits for mouse-up).
+     pub fn drag_selecting(&self) -> bool {
+-        self.dragging
++        self.dragging || self.text_drag.as_ref().is_some_and(super::text_drag::TextDrag::moved)
+     }
+ }
+ 
+@@ -100,6 +100,7 @@ pub(crate) struct PageTextTool<'a> {
+     text_cursor: Cursor,
+     /// The modifier a link tip names for following the link.
+     link_key: &'static str,
++    os: Os,
+ }
+ 
+ /// What the page tool needs of a press, resolved once.
+@@ -132,7 +133,7 @@ impl<'a> PageTextTool<'a> {
+     pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>, body: &'a PageBody<'a>, shell: &ShellInfo) -> Self {
+         let text_cursor = text_cursor(shell);
+         let link_key = if shell.os == Os::Mac { "⌘" } else { "Ctrl" };
+-        PageTextTool { app, layout, body, text_cursor, link_key }
++        PageTextTool { app, layout, body, text_cursor, link_key, os: shell.os }
+     }
+ 
+     fn pointer_at(&self, pos: Pos2, clicks: u32) -> Option<(usize, f32, f32, u8)> {
+@@ -286,6 +287,9 @@ impl CanvasTool for PageTextTool<'_> {
+         }
+         let hf_zone = self.hf_zone(page, y);
+         let hf_enter = enters_header_footer(self.app, story, hf_zone);
++        if !over_text && self.app.canvas.text_drag.is_none() && super::text_drag::press(self.app, &layout, page, x, y, pointer) {
++            return ToolAction::Claimed;
++        }
+         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
+         // A press in the header or footer band keeps the gesture: its release decides a double-click there
+         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
+@@ -299,6 +303,12 @@ impl CanvasTool for PageTextTool<'_> {
+             self.app.canvas.object_gesture = Some(g);
+             return;
+         }
++        if self.app.canvas.text_drag.is_some() {
++            let at = cx.rect.clamp(pointer.pos);
++            let story = self.app.session.sel.focus.story;
++            super::text_drag::drag(self.app, &layout, self.body.pages, at, |app, page, x, y| pointer_story(app, &layout, page, x, y, story));
++            return;
++        }
+         if !self.app.canvas.dragging {
+             return;
+         }
+@@ -310,6 +320,16 @@ impl CanvasTool for PageTextTool<'_> {
+ 
+     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+         let layout = self.layout.clone();
++        if let Some(held) = &self.app.canvas.text_drag {
++            // A press on the selection that never moved: the click it was, now that it is over.
++            if let Some(click) = held.click() {
++                self.press(&click, cx);
++                self.app.canvas.text_drag = None;
++            } else if let Some(held) = self.app.canvas.text_drag.take() {
++                super::text_drag::release(self.app, held, pointer, self.os);
++                return;
++            }
++        }
+         let selected = self.app.canvas.dragging;
+         if let Some(g) = self.app.canvas.object_gesture.take() {
+             // `false`: a click on the text under a Behind Text object, finished as a text click below.
+@@ -349,12 +369,14 @@ impl CanvasTool for PageTextTool<'_> {
+         if let Some(g) = self.app.canvas.object_gesture.take() {
+             g.cancel(self.app);
+         }
++        self.app.canvas.text_drag = None;
+         self.app.canvas.dragging = false;
+         self.app.canvas.column_drag = None;
+         self.app.canvas.unit_drag = None;
+     }
+ 
+     fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
++        super::text_drag::paint(self.app, draw, &self.layout, self.body.pages);
+         if let Some(g) = self.app.canvas.object_gesture() {
+             g.paint(&*self.app, draw, self.body);
+         }
+@@ -371,6 +393,9 @@ impl CanvasTool for PageTextTool<'_> {
+         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
+             return c;
+         }
++        if self.app.canvas.text_drag.as_ref().is_some_and(super::text_drag::TextDrag::moved) {
++            return Cursor::System(if super::text_drag::copies(&pointer, self.os) { CursorIcon::Copy } else { CursorIcon::Move });
++        }
+         // Off the paper a held drag keeps its pointer. The selection bar takes precedence
+         // over the Format Painter there too (#8434).
+         let arrow = if let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) {
+@@ -389,6 +414,13 @@ impl CanvasTool for PageTextTool<'_> {
+         if pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some() {
+             return Cursor::System(CursorIcon::PointingHand);
+         }
++        // Selected text can be dragged from here.
++        if !self.app.canvas.dragging
++            && let Some((page, x, y)) = page_of(self.body.pages, pointer.pos)
++            && super::text_drag::over(self.app, &self.layout, page, x, y)
++        {
++            return Cursor::System(CursorIcon::Default);
++        }
+         // Highlighter mode: hide the system pointer while `paint` draws the highlighter pen (#6461).
+         if self.app.canvas.highlighter.is_some() && pointer.pos.x.is_finite() && pointer.pos.y.is_finite() {
+             return Cursor::Painted(PaintedCursor::Hidden);
+diff --git a/crates/ui-egui/src/canvas/tests.rs b/crates/ui-egui/src/canvas/tests.rs
+index c22d486..038e0d4 100644
+--- a/crates/ui-egui/src/canvas/tests.rs
++++ b/crates/ui-egui/src/canvas/tests.rs
+@@ -1950,6 +1950,8 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
+     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+     a.run("select.text", json!({"text": "here"})).unwrap();
+     a.run("insert.link", json!({"url": "https://example.com/"})).unwrap();
++    // Over selected text the pointer is an arrow, as it can be dragged.
++    a.run("caret.set", json!({"pos": {"block": 0, "off": 0}})).unwrap();
+     a.run("view.commentsPane", json!({"value": false})).unwrap();
+     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+         |ui, app: &mut WordApp| {
+diff --git a/crates/ui-egui/src/canvas/text_drag.rs b/crates/ui-egui/src/canvas/text_drag.rs
+new file mode 100644
+index 0000000..8fb2a4e
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/text_drag.rs
+@@ -0,0 +1,209 @@
++//! Dragging the selected text with the pointer: a press on the selection waits, and once the pointer has moved, a bar
++//! shows where the text will go. The release moves it there (Ctrl, or Option on a Mac, copies it). A press that never
++//! moves is an ordinary click, given to the text tool on its release.
++
++use craft::host::target::Os;
++use craft::pages::ui::PlacedPage;
++use craft::ui::canvas::ToolPointer;
++use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
++use egui::{Pos2, pos2};
++use serde_json::json;
++use wordcraft_doc::{Pos, StoryRef};
++use wordcraft_layout::DocLayout;
++
++use super::input::page_of;
++use crate::WordApp;
++
++/// How far the pointer moves before a press on the selection drags it.
++const SLOP: f32 = 4.0;
++
++/// See [`super::CanvasState::text_drag`].
++pub(crate) struct TextDrag {
++    press: ToolPointer,
++    moved: bool,
++    /// Where the text would go, with the page it shows on.
++    to: Option<(Pos, usize)>,
++}
++
++impl TextDrag {
++    pub(crate) fn moved(&self) -> bool {
++        self.moved
++    }
++
++    /// The press the text tool takes after all, when the pointer never left it.
++    pub(super) fn click(&self) -> Option<ToolPointer> {
++        (!self.moved).then_some(self.press)
++    }
++}
++
++pub(super) fn copies(pointer: &ToolPointer, os: Os) -> bool {
++    if os == Os::Mac { pointer.mods.alt } else { pointer.mods.cmd }
++}
++
++/// Whether the point (`x`, `y`) of `page` is on selected text that can be dragged.
++pub(super) fn over(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32) -> bool {
++    if app.session.sel.is_collapsed()
++        || app.session.view.read_mode
++        || app.session.painter.is_some()
++        || app.canvas.highlighter.is_some()
++        || !crate::app::command_board::command_enabled(app, "edit.moveText")
++    {
++        return false;
++    }
++    let (a, b) = app.session.sel.ordered();
++    let point = wordcraft_geom::Point::new(x, y);
++    layout.selection_rects(&app.session.doc, &a, &b, page).into_iter().any(|(on, r)| on == page && r.contains(point))
++}
++
++/// A plain press on the selection holds it, to drag it or to be a click.
++pub(super) fn press(app: &mut WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, pointer: &ToolPointer) -> bool {
++    let m = pointer.mods;
++    if pointer.clicks > 1 || m.shift || m.alt || m.ctrl || m.cmd || !over(app, layout, page, x, y) {
++        return false;
++    }
++    app.canvas.text_drag = Some(TextDrag { press: *pointer, moved: false, to: None });
++    true
++}
++
++/// Follows the pointer to `at`; `story` is the one under a point of a page.
++pub(super) fn drag(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], at: Pos2, story: impl Fn(&WordApp, usize, f32, f32) -> StoryRef) {
++    let Some(mut held) = app.canvas.text_drag.take() else { return };
++    held.moved |= held.press.pos.distance(at) > SLOP;
++    if held.moved
++        && let Some((page, x, y)) = page_of(pages, at)
++    {
++        held.to = layout.hit(page, x, y, story(app, page, x, y)).map(|to| (to, page));
++    }
++    app.canvas.text_drag = Some(held);
++}
++
++/// Drops the text where the bar shows.
++pub(super) fn release(app: &mut WordApp, held: TextDrag, pointer: &ToolPointer, os: Os) {
++    let Some((to, page)) = held.to else { return };
++    let to = serde_json::to_value(&to).unwrap_or_default();
++    if app.run("edit.moveText", json!({"to": to, "copy": copies(pointer, os)})).is_ok() {
++        app.session.set_page_hint(page);
++    }
++}
++
++/// The bar where the text would go.
++pub(super) fn paint(app: &WordApp, draw: &Draw<'_>, layout: &DocLayout, pages: &[PlacedPage]) {
++    let Some((to, page)) = app.canvas.text_drag.as_ref().and_then(|held| held.to.as_ref()) else { return };
++    let Some(c) = layout.caret_on(to, *page) else { return };
++    let Some(placed) = pages.iter().find(|p| p.page == c.page) else { return };
++    let scale = placed.scale as f32;
++    let from = pos2((placed.rect.min.x + c.x * scale).round(), placed.rect.min.y + c.top * scale);
++    let end = if c.width > 0.0 { pos2(from.x + c.width * scale, from.y) } else { pos2(from.x, from.y + c.height * scale) };
++    draw.stroke(&PaintShape::Path(vec![from, end]), StrokeWidth::Thick, draw.role(|c| c.overlay.stroke));
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
++    use serde_json::json;
++    use wordcraft_doc::StoryRef;
++
++    use crate::WordApp;
++
++    type Rig = egui_kittest::Harness<'static, WordApp>;
++
++    fn rig(text: &str) -> Rig {
++        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
++        session.run("text.insert", &json!({ "text": text })).unwrap();
++        let mut h = crate::test_harness::builder().with_size(vec2(1300.0, 900.0)).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            WordApp::new(session, crate::Services::default()),
++        );
++        crate::test_harness::frames(&mut h, 20);
++        h
++    }
++
++    fn pick(h: &mut Rig, a: usize, b: usize) {
++        h.state_mut().run("select.range", json!({"anchor": {"block": 0, "off": a}, "focus": {"block": 0, "off": b}})).unwrap();
++        crate::test_harness::frames(h, 5);
++    }
++
++    /// On screen, the middle of the line just before the letter at `off`.
++    fn place(h: &mut Rig, off: usize) -> Pos2 {
++        let app = h.state_mut();
++        let mut at = app.session.sel.focus.clone();
++        at.off = off;
++        let c = app.session.layout().caret_on(&at, 0).unwrap();
++        crate::canvas::page_to_screen(app, c.page, c.x, c.top + c.height / 2.0).unwrap()
++    }
++
++    fn button(h: &mut Rig, at: Pos2, pressed: bool, modifiers: Modifiers) {
++        h.event_modifiers(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers }, modifiers);
++        crate::test_harness::frames(h, 2);
++    }
++
++    fn drag(h: &mut Rig, from: Pos2, to: Pos2, modifiers: Modifiers) {
++        h.event(Event::PointerMoved(from));
++        crate::test_harness::frames(h, 2);
++        button(h, from, true, Modifiers::NONE);
++        for step in 1..=4 {
++            h.event_modifiers(Event::PointerMoved(from.lerp(to, step as f32 / 4.0)), modifiers);
++            crate::test_harness::frames(h, 1);
++        }
++    }
++
++    fn body(h: &Rig) -> String {
++        h.state().session.doc.plain_text(StoryRef::Body).trim_end().to_string()
++    }
++
++    #[test]
++    fn selected_text_is_dragged_to_another_place_and_ctrl_copies_it() {
++        let mut h = rig("One two three four");
++        pick(&mut h, 4, 8);
++        let (from, to) = (place(&mut h, 6), place(&mut h, 14));
++        drag(&mut h, from, to, Modifiers::NONE);
++        assert_eq!(body(&h), "One two three four", "nothing moves before the release");
++        assert!(h.state().canvas.drag_selecting());
++        button(&mut h, to, false, Modifiers::NONE);
++        assert_eq!(body(&h), "One three two four");
++        let (a, b) = h.state().session.sel.ordered();
++        assert_eq!((a.off, b.off), (10, 14), "the moved text stays selected");
++        h.state_mut().run("edit.undo", json!({})).unwrap();
++        assert_eq!(body(&h), "One two three four", "one step undoes it");
++
++        pick(&mut h, 4, 8);
++        drag(&mut h, from, to, Modifiers::CTRL);
++        button(&mut h, to, false, Modifiers::CTRL);
++        assert_eq!(body(&h), "One two three two four");
++    }
++
++    #[test]
++    fn a_click_on_the_selection_places_the_caret_and_escape_keeps_the_text() {
++        let mut h = rig("One two three four");
++        pick(&mut h, 4, 13);
++        let at = place(&mut h, 7);
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(&mut h, 2);
++        button(&mut h, at, true, Modifiers::NONE);
++        assert!(!h.state().session.sel.is_collapsed(), "the press waits");
++        button(&mut h, at, false, Modifiers::NONE);
++        assert!(h.state().session.sel.is_collapsed() && h.state().session.sel.focus.off == 7, "{:?}", h.state().session.sel);
++        crate::test_harness::frames(&mut h, 60);
++
++        pick(&mut h, 4, 8);
++        let (from, to) = (place(&mut h, 6), place(&mut h, 14));
++        drag(&mut h, from, to, Modifiers::NONE);
++        h.key_press(Key::Escape);
++        crate::test_harness::frames(&mut h, 2);
++        button(&mut h, to, false, Modifiers::NONE);
++        assert_eq!(body(&h), "One two three four");
++
++        // A press off the selection still selects.
++        crate::test_harness::frames(&mut h, 60);
++        pick(&mut h, 4, 8);
++        let (from, to) = (place(&mut h, 14), place(&mut h, 18));
++        drag(&mut h, from, to, Modifiers::NONE);
++        button(&mut h, to, false, Modifiers::NONE);
++        let (a, b) = h.state().session.sel.ordered();
++        assert_eq!((a.off, b.off, body(&h).as_str()), (14, 18, "One two three four"));
++    }
++}
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index d54d560..dbd15a6 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -36,8 +36,8 @@ pub(crate) struct ChromeOpen {
+     pub(crate) find_format: serde_json::Value,
+     /// View › Split.
+     pub(crate) split: crate::canvas::split::Split,
+-    /// How far a window that started maximized is with filling its screen.
+-    pub(crate) refit: crate::app::refit::Refit,
++    /// Review › Reviewing Pane.
++    pub(crate) reviewing: crate::panes::Reviewing,
+     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+@@ -443,6 +443,7 @@ impl WordApp {
+         v.styles_pane.hash(&mut h);
+         v.style_inspector.hash(&mut h);
+         v.comments_pane.hash(&mut h);
++        self.chrome.reviewing.open.hash(&mut h);
+         v.clipboard_pane.hash(&mut h);
+         v.smart_art_pane.hash(&mut h);
+         v.accessibility_pane.hash(&mut h);
+diff --git a/crates/ui-egui/src/chrome/title_bar.rs b/crates/ui-egui/src/chrome/title_bar.rs
+index 8cb0227..d2a43f4 100644
+--- a/crates/ui-egui/src/chrome/title_bar.rs
++++ b/crates/ui-egui/src/chrome/title_bar.rs
+@@ -155,7 +155,18 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+             if id == "edit.undo" {
+                 button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
+             }
++            // As on the ribbon: a click arms it for one use, a double-click keeps it on for several.
++            let painter = id == "edit.formatPainter";
++            if painter && let Some((_, _, sticky)) = &app.session.painter {
++                button = button.selected(*sticky);
++                if !*sticky {
++                    button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
++                }
++            }
+             let out = button.show(ui);
++            if painter && out.clicks > 0 && ui.input(|i| i.pointer.any_released()) {
++                app.note_format_painter_release(ui.ctx(), out.clicks == 2);
++            }
+             rects.push(out.response.rect);
+             // The ribbon's command menu: on or off the toolbar, and the customize rows.
+             let request = RibbonMenuRequest::new(Some(CommandRef::new(id.as_str())), out.response.rect.left_bottom());
+diff --git a/crates/ui-egui/src/dialogs/customize_keyboard.rs b/crates/ui-egui/src/dialogs/customize_keyboard.rs
+index 4675b92..3fa4b5a 100644
+--- a/crates/ui-egui/src/dialogs/customize_keyboard.rs
++++ b/crates/ui-egui/src/dialogs/customize_keyboard.rs
+@@ -4,7 +4,7 @@
+ //! reach the session's keymap in `settle`, and the hub saves the preferences. Every change a script makes goes
+ //! through `tools.customizeKeyboard`, so agents get the same result without the dialog.
+ 
+-use craft::keymap::{Binding, CommandDef, Keymap, Overrides};
++use craft::keymap::{Binding, CommandDef, CommandRef, Keymap, Overrides};
+ use craft::menu::shortcuts::{Area, DialogState, Layout, Options, Outcome, ShortcutsDialog};
+ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+ use egui::{Context, Ui};
+@@ -15,7 +15,7 @@ use super::host::{DialogHooks, Settle, open_with};
+ use crate::WordApp;
+ 
+ /// The name the dialog opens under (dg.A2) and the key of its id.
+-const KEY: &str = "customizeKeyboard";
++pub(crate) const KEY: &str = "customizeKeyboard";
+ 
+ /// The fields automation may set; the rest of the dialog's report is read only.
+ const SETTABLE: [&str; 6] = ["search", "area", "command", "pressed", "assign", "remove"];
+@@ -27,6 +27,10 @@ pub(crate) struct CustomizeKeyboardDialog {
+     state: DialogState,
+     /// Fields set by automation, applied on the next pass: the framework applies them through a `Ui`.
+     sets: Vec<(String, Value)>,
++    /// The command the dialog opens on, until the board's keymap lists it.
++    target: Option<CommandRef>,
++    /// The symbol the dialog is for, in its title: its row is one of hundreds.
++    about: Option<String>,
+     /// The overrides after the last edit, until `settle` has copied them to the session.
+     pending: Option<Overrides>,
+ }
+@@ -34,7 +38,13 @@ pub(crate) struct CustomizeKeyboardDialog {
+ impl CustomizeKeyboardDialog {
+     /// A dialog that has not shown yet.
+     pub(crate) fn new() -> Self {
+-        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets: Vec::new(), pending: None }
++        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets: Vec::new(), target: None, about: None, pending: None }
++    }
++
++    /// A dialog that opens with `command` chosen (Insert › Symbol › Shortcut Key…).
++    fn for_command(command: CommandRef) -> Self {
++        let about = command.params.get("char").and_then(Value::as_str).map(str::to_string);
++        CustomizeKeyboardDialog { target: Some(command), about, ..Self::new() }
+     }
+ 
+     /// The overrides to hand to `settle` now, once.
+@@ -134,11 +144,24 @@ impl StackDialog for CustomizeKeyboardDialog {
+             // PLAN: assumed `craft::ui::runtime::commands::keymap(&Context) -> Option<Arc<Keymap>>` (chrome-w6, ch.C22)
+             self.keymap = craft::ui::runtime::commands::keymap(ui.ctx()).map(|board| (*board).clone());
+         }
++        // A symbol's command is on the board from the frame after the dialog was asked for.
++        if let Some(target) = &self.target {
++            if self.keymap.as_ref().is_some_and(|keymap| keymap.bindable(target).is_some()) {
++                self.sets.extend([("area".to_string(), json!("All Commands")), ("command".to_string(), json!(target.key()))]);
++                self.target = None;
++            } else {
++                self.keymap = craft::ui::runtime::commands::keymap(ui.ctx()).map(|board| (*board).clone());
++                ui.ctx().request_repaint();
++            }
++        }
+         let Some(keymap) = self.keymap.as_mut() else {
+             // Without the command board there is no catalog to list.
+             return Some(DialogResult::Cancel);
+         };
+-        let options = options();
++        let mut options = options();
++        if let Some(about) = &self.about {
++            options.title = Some(format!("{}: {about}", tl!("Customize Keyboard")));
++        }
+         // A frame can run two passes: the queue is taken once, so a second pass applies nothing twice.
+         for (field, value) in std::mem::take(&mut self.sets) {
+             // PLAN: a refused value is dropped; `StackDialog::set_json_field` has no `Ui` to answer with, so it validates the name only.
+@@ -201,6 +224,11 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
+     Some(open_with(app, parent, CustomizeKeyboardDialog::new(), DialogHooks { prepare: None, settle }))
+ }
+ 
++/// Opens the dialog on `command`, over the dialog that asks for its shortcut.
++pub(crate) fn open_on(app: &mut WordApp, command: CommandRef, parent: DialogId) {
++    open_with(app, Some(parent), CustomizeKeyboardDialog::for_command(command), DialogHooks { prepare: None, settle });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use craft::keymap::{Binding, CommandRef};
+diff --git a/crates/ui-egui/src/dialogs/dialogs_insert/columns.rs b/crates/ui-egui/src/dialogs/dialogs_insert/columns.rs
+index ac5a8c2..1232959 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_insert/columns.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_insert/columns.rs
+@@ -9,7 +9,7 @@ use craft::ui::layout_components::Stack;
+ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::sections::GroupBox;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Map, Value, json};
+@@ -125,7 +125,12 @@ impl WordForm for DropCapForm {
+                 }
+                 let mut lines = Some(f64::from(self.lines));
+                 Field::new(word("Lines to drop:")).show(ui, |ui, _| {
+-                    NumberField::new(word("Lines to drop:"), Bind::bound(&mut lines)).range(1.0..=10.0).step(1.0).enabled(enabled).show(ui);
++                    NumberField::new(word("Lines to drop:"), Bind::bound(&mut lines))
++                        .step_arrows(StepArrows::Trailing)
++                        .range(1.0..=10.0)
++                        .step(1.0)
++                        .enabled(enabled)
++                        .show(ui);
+                 });
+                 if let Some(n) = lines {
+                     self.lines = n.round().clamp(1.0, 10.0) as u32;
+@@ -134,6 +139,7 @@ impl WordForm for DropCapForm {
+                     let mut distance = Some(f64::from(self.distance));
+                     Field::new(word("Distance from text:")).show(ui, |ui, _| {
+                         NumberField::length(word("Distance from text:"), Bind::bound(&mut distance), lengths(unit))
++                            .step_arrows(StepArrows::Trailing)
+                             .range(0.0..=22.0 * 72.0)
+                             .enabled(enabled)
+                             .show(ui);
+diff --git a/crates/ui-egui/src/dialogs/dialogs_insert/symbol.rs b/crates/ui-egui/src/dialogs/dialogs_insert/symbol.rs
+index 474ae46..0b24cbb 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_insert/symbol.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_insert/symbol.rs
+@@ -3,7 +3,9 @@ use std::sync::Arc;
+ use craft::behavior::{ColumnWidth, Selection, SelectionChange, keyed};
+ use craft::font_manager::Catalog;
+ use craft::font_manager::picker::FontPickerSettings;
++use craft::keymap::CommandRef;
+ use craft::theme::Mode;
++use craft::ui::buttons::Button;
+ use craft::ui::contract::{Bind, CollectionEvent, ColumnKey, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
+ use craft::ui::display::{Kbd, Text};
+@@ -275,6 +277,16 @@ impl SymbolForm {
+         Some(if self.font.is_empty() { json!({"char": c.to_string()}) } else { json!({"char": c.to_string(), "font": self.font}) })
+     }
+ 
++    /// The command a shortcut for the shown symbol runs.
++    fn key_command(&self) -> Option<CommandRef> {
++        let i = self.insertion()?;
++        Some(if i.params.as_object().is_some_and(|p| !p.is_empty()) {
++            CommandRef::with_params(i.command, i.params)
++        } else {
++            CommandRef::new(i.command)
++        })
++    }
++
+     /// What OK inserts for the shown tab; `None` while nothing is selected.
+     fn insertion(&self) -> Option<Insertion> {
+         if self.tab == 1 {
+@@ -300,6 +312,8 @@ pub(crate) struct SymbolDialog {
+     settings: FontPickerSettings,
+     /// The font box changed `settings` since the app last saved them.
+     settings_changed: bool,
++    /// Shortcut Key… was pressed: the settle hook opens Customize Keyboard on the shown symbol.
++    ask_key: bool,
+     /// Insert mode: OK files the form here for the settle hook to insert.
+     held: HeldAnswer<SymbolForm>,
+ }
+@@ -319,6 +333,7 @@ impl SymbolDialog {
+             catalog: None,
+             settings: FontPickerSettings::default(),
+             settings_changed: false,
++            ask_key: false,
+             held: HeldAnswer::new(),
+         };
+         open_with(app, parent, dialog, Self::hooks())
+@@ -335,6 +350,7 @@ impl SymbolDialog {
+             catalog: None,
+             settings: FontPickerSettings::default(),
+             settings_changed: false,
++            ask_key: false,
+             held: HeldAnswer::new(),
+         }
+     }
+@@ -387,6 +403,13 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+         // PLAN: assumed `WordApp::set_font_picker_settings` (ribbon-w11, S-L284, S-L316).
+         app.set_font_picker_settings(settings);
+     }
++    let asked =
++        app.dialog_host.get_mut_by_id::<SymbolDialog>(id).and_then(|d| std::mem::take(&mut d.ask_key).then(|| d.form.key_command()).flatten());
++    if let Some(command) = asked {
++        // The catalog lists the symbol from the next frame on, before the dialog first draws.
++        app.symbol_key_target = (command.id == wordcraft_engine::keymap::INSERT_SYMBOL).then(|| command.params.clone());
++        crate::dialogs::customize_keyboard::open_on(app, command, id);
++    }
+     let Some(form) = filed else { return settled(app, id) };
+     let answer = match form.insertion() {
+         None => Ok(()),
+@@ -458,7 +481,7 @@ impl StackDialog for SymbolDialog {
+ 
+     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Option<SymbolPick>>> {
+         let picking = self.request.is_some();
+-        let SymbolDialog { form, catalog, settings, settings_changed, held, .. } = self;
++        let SymbolDialog { form, catalog, settings, settings_changed, held, ask_key, .. } = self;
+         if !picking {
+             // An accepted insert leaves the dialog open: drop the accepted answer.
+             let _ = held.finish();
+@@ -470,7 +493,13 @@ impl StackDialog for SymbolDialog {
+         } else {
+             dialog.ok_label(word("Insert")).cancel_label(word("Close")).accept_stays_open(true).held(&mut *held)
+         };
+-        let out = dialog.show(ui, |ui, cx, form| symbol_body(ui, cx, form, catalog.as_ref(), settings, picking));
++        let out = dialog.show(ui, |ui, cx, form| {
++            let ok = symbol_body(ui, cx, form, catalog.as_ref(), settings, picking);
++            if !picking {
++                *ask_key |= shortcut_row(ui, form);
++            }
++            ok
++        });
+         *settings_changed |= *settings != before;
+         if picking {
+             let pick = |form: &SymbolForm| form.selected.map(|ch| SymbolPick { ch, font: form.font.clone() });
+@@ -524,6 +553,26 @@ fn symbol_body(
+     form.insertion().is_some()
+ }
+ 
++/// Shortcut Key… and the shown symbol's shortcut, if it has one; whether the button was pressed.
++fn shortcut_row(ui: &mut Ui, form: &SymbolForm) -> bool {
++    let command = form.key_command();
++    let chord = command.as_ref().and_then(|c| craft::ui::runtime::commands::chord(ui.ctx(), c));
++    let mut asked = false;
++    Row::new().show(ui, |ui, _| {
++        asked = Button::new(word("Shortcut Key…")).enabled(command.is_some()).show(ui).clicked();
++        Text::new(word("Shortcut key:")).show(ui);
++        match &chord {
++            Some(chord) => {
++                Kbd::chord(*chord).show(ui);
++            }
++            None => {
++                Text::new(word("(none)")).show(ui);
++            }
++        }
++    });
++    asked
++}
++
+ /// Paints `ch` in `font` as the tile's picture. The image comes from `previews::glyph_image`.
+ fn paint_glyph(cx: &ContentPainterCx<'_>, rect: egui::Rect, ch: char, font: &str, dark: bool) {
+     let ctx = cx.painter.ctx();
+@@ -568,7 +617,9 @@ fn special_table(ui: &mut Ui, form: &mut SymbolForm) -> bool {
+             let shown = if c.is_whitespace() || matches!(*c, '\u{00AD}' | '\u{200B}' | '\u{2060}') { String::new() } else { c.to_string() };
+             let row = ListRow::new(shown).cells(icx.cells()).cell(name.clone(), word(label));
+             // The chord comes from the framework's command chords, as the ribbon's.
+-            match command.and_then(|id| craft::ui::runtime::commands::chord(&ctx, &craft::ui::runtime::commands::CommandRef::from(id))) {
++            let command = command
++                .map_or_else(|| CommandRef::with_params(wordcraft_engine::keymap::INSERT_SYMBOL, json!({"char": c.to_string()})), CommandRef::new);
++            match craft::ui::runtime::commands::chord(&ctx, &command) {
+                 Some(chord) => row.cell_field(keys.clone(), Kbd::chord(chord), |_| ()),
+                 None => row,
+             }
+diff --git a/crates/ui-egui/src/dialogs/dialogs_insert/tests.rs b/crates/ui-egui/src/dialogs/dialogs_insert/tests.rs
+index fe40b3c..452f944 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_insert/tests.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_insert/tests.rs
+@@ -678,3 +678,50 @@ fn symbol_font_box_style_row_sets_the_picked_face() {
+     let font = ["font", "textFont"].iter().filter_map(|k| fields.get(*k).and_then(serde_json::Value::as_str)).find(|f| !f.is_empty());
+     crate::test_harness::assert_names_face(&catalog, font.unwrap_or_default(), "Inter", "Medium");
+ }
++
++/// Shortcut Key… in the Symbol dialog opens Customize Keyboard on the shown symbol, and the keys chosen there type it.
++#[test]
++fn a_symbol_gets_a_shortcut_of_its_own() {
++    use crate::dialogs::customize_keyboard;
++    use craft::ui::dialog::{StackDialog as _, dialog_id};
++
++    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
++    remember_symbol(&mut a, "Ω", "DejaVu Sans");
++    let mut h = symbol_double_click_harness(a);
++    crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
++    h.run_steps(3);
++    h.get_by_label("Shortcut Key…").click();
++    h.run_steps(5);
++
++    let id = dialog_id(customize_keyboard::KEY);
++    let fields = |h: &egui_kittest::Harness<'static, WordApp>| {
++        h.state()
++            .dialog_host
++            .get_by_id::<customize_keyboard::CustomizeKeyboardDialog>(id)
++            .and_then(|d| d.json_fields())
++            .expect("Customize Keyboard is open")
++    };
++    let shown = fields(&h)["command"].to_string();
++    assert!(shown.contains("insert.symbol") && shown.contains('Ω'), "it shows the symbol's own command: {shown}");
++    let ctx = h.ctx.clone();
++    for (field, value) in [("pressed", json!("Mod+Alt+Shift+O")), ("assign", json!(true))] {
++        h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).unwrap();
++        h.run_steps(2);
++    }
++    let saved = serde_json::to_string(&h.state().prefs()).unwrap();
++    assert!(saved.contains("Shift+O") && saved.contains('Ω'), "the shortcut is kept with the user's settings");
++    for _ in 0..2 {
++        h.key_press(egui::Key::Escape);
++        h.run_steps(5);
++    }
++
++    // Another start of the app, with those settings.
++    let mut b = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
++    b.apply_prefs(serde_json::from_str(&saved).unwrap());
++    let mut h = symbol_double_click_harness(b);
++    h.run_steps(5);
++    h.key_press_modifiers(egui::Modifiers { ctrl: true, command: true, alt: true, shift: true, mac_cmd: false }, egui::Key::O);
++    h.run_steps(5);
++    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
++    assert!(text.starts_with('Ω'), "the keys type the symbol: {text:?}");
++}
+diff --git a/crates/ui-egui/src/dialogs/dialogs_layout.rs b/crates/ui-egui/src/dialogs/dialogs_layout.rs
+index d7f3a92..75e3bc2 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_layout.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_layout.rs
+@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
+ use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+ use craft::ui::dialog::DialogId;
+ use craft::ui::runtime::env::{LengthUnits, UnitKind};
+-use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick};
++use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick, StepArrows};
+ use egui::Ui;
+ use serde_json::Value;
+ 
+@@ -108,7 +108,11 @@ pub(crate) fn count_box(
+ ) -> bool {
+     let was = f64::from(*value);
+     let mut shown = Some(was);
+-    NumberField::new(label, Bind::bound(&mut shown)).range(f64::from(*range.start())..=f64::from(*range.end())).enabled(enabled).show(ui);
++    NumberField::new(label, Bind::bound(&mut shown))
++        .step_arrows(StepArrows::Trailing)
++        .range(f64::from(*range.start())..=f64::from(*range.end()))
++        .enabled(enabled)
++        .show(ui);
+     match shown {
+         Some(n) if n != was => {
+             *value = (n.round().max(0.0) as u32).clamp(*range.start(), *range.end());
+@@ -129,7 +133,7 @@ pub(crate) fn length_field(ui: &mut Ui, label: &str, value: &mut f32, lengths: L
+     // The form takes the field's edit events, not a write into a copy that lives one pass: an edit that commits as the
+     // dialog files its OK (Enter, or a click on OK) reaches the form in the pass that files it.
+     let out = labelled(ui, label.to_string(), |name, ui| {
+-        NumberField::length(name, Bind::given(Some(was)), lengths).range(range.clone()).enabled(enabled).show(ui)
++        NumberField::length(name, Bind::given(Some(was)), lengths).step_arrows(StepArrows::Trailing).range(range.clone()).enabled(enabled).show(ui)
+     });
+     match out.as_ref().and_then(|out| edited(&out.edit.events)) {
+         Some(n) if n != was => {
+@@ -143,7 +147,9 @@ pub(crate) fn length_field(ui: &mut Ui, label: &str, value: &mut f32, lengths: L
+ /// A percentage field over `value`; true when the user changed it.
+ pub(crate) fn percent_field(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f64>) -> bool {
+     let was = f64::from(*value);
+-    let out = labelled(ui, label.to_string(), |name, ui| NumberField::new(name, Bind::given(Some(was))).range(range.clone()).unit("%").show(ui));
++    let out = labelled(ui, label.to_string(), |name, ui| {
++        NumberField::new(name, Bind::given(Some(was))).step_arrows(StepArrows::Trailing).range(range.clone()).unit("%").show(ui)
++    });
+     match out.as_ref().and_then(|out| edited(&out.edit.events)) {
+         Some(n) if n != was => {
+             *value = n as f32;
+@@ -167,7 +173,11 @@ pub(crate) fn named_field<K: NumberName + 'static>(
+     let presets = vec![Entry::new(NumberPick::Choice(name.0.id()), name.1.to_string()).checked(matches!(*value, NamedOr::Named(_)))];
+     labelled(ui, label.to_string(), |name, ui| {
+         {
+-            let field = NumberField::named(name, Bind::bound(&mut *value)).range(range.clone()).presets(&presets).enabled(enabled);
++            let field = NumberField::named(name, Bind::bound(&mut *value))
++                .step_arrows(StepArrows::Trailing)
++                .range(range.clone())
++                .presets(&presets)
++                .enabled(enabled);
+             match lengths {
+                 Some(lengths) => field.lengths(lengths),
+                 None => field,
+diff --git a/crates/ui-egui/src/dialogs/dialogs_layout/page.rs b/crates/ui-egui/src/dialogs/dialogs_layout/page.rs
+index a4058cf..d8d23fd 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_layout/page.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_layout/page.rs
+@@ -7,7 +7,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::{Label, LengthUnits};
+ use craft::ui::sections::Section;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -429,8 +429,11 @@ impl WordForm for PageNumbersForm {
+         }
+         let fmt = self.format.clone();
+         let codec = craft::behavior::NumberCodec::new(craft::behavior::Reader::new(), 0).or_parse(move |s| parse_page_start(s, &fmt));
+-        let out =
+-            NumberField::new(tl!("Start at:").to_string(), Bind::given(Some(f64::from(self.start)))).codec(codec).range(0.0..=100_000.0).show(ui);
++        let out = NumberField::new(tl!("Start at:").to_string(), Bind::given(Some(f64::from(self.start))))
++            .step_arrows(StepArrows::Trailing)
++            .codec(codec)
++            .range(0.0..=100_000.0)
++            .show(ui);
+         let clamp_start = |n: f64| (n.round().max(0.0) as u32).clamp(0, 100_000);
+         for event in out.edit.events.iter() {
+             match event {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_layout/print.rs b/crates/ui-egui/src/dialogs/dialogs_layout/print.rs
+index 2cf1a04..f06a433 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_layout/print.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_layout/print.rs
+@@ -5,7 +5,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::sections::{DialogRole, FooterButton, Section};
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use wordcraft_engine::cmd::mailings::{ENVELOPE_SIZES, LABEL_PRODUCTS};
+@@ -219,14 +219,22 @@ impl WordForm for LabelsForm {
+             });
+             single = mode == 1;
+             if let Some(Some(v)) = labelled(ui, tl!("Row:"), |name, ui| {
+-                NumberField::new(name, Bind::given(Some(row as f64))).range(1.0..=rows.max(1) as f64).enabled(single_on).show(ui)
++                NumberField::new(name, Bind::given(Some(row as f64)))
++                    .step_arrows(StepArrows::Trailing)
++                    .range(1.0..=rows.max(1) as f64)
++                    .enabled(single_on)
++                    .show(ui)
+             })
+             .and_then(|out| out.value().copied())
+             {
+                 row = v as usize;
+             }
+             if let Some(Some(v)) = labelled(ui, tl!("Column:"), |name, ui| {
+-                NumberField::new(name, Bind::given(Some(col as f64))).range(1.0..=cols.max(1) as f64).enabled(single_on).show(ui)
++                NumberField::new(name, Bind::given(Some(col as f64)))
++                    .step_arrows(StepArrows::Trailing)
++                    .range(1.0..=cols.max(1) as f64)
++                    .enabled(single_on)
++                    .show(ui)
+             })
+             .and_then(|out| out.value().copied())
+             {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_lists.rs b/crates/ui-egui/src/dialogs/dialogs_lists.rs
+index ea487cb..cb5a1b9 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_lists.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_lists.rs
+@@ -15,7 +15,7 @@ use craft::ui::primitives::{ContentPainterCx, TextRun};
+ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+ use craft::ui::sections::Section;
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::{Color32, Rect, Ui, pos2};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -72,6 +72,7 @@ fn length_field(ui: &mut Ui, salt: &'static str, label: Label, lengths: LengthUn
+         .id_salt(salt)
+         .show(ui, |ui, _| {
+             NumberField::length(label.clone(), Bind::given(Some(f64::from(*points))), lengths)
++                .step_arrows(StepArrows::Trailing)
+                 .range(POSITION_RANGE)
+                 .enabled(enabled)
+                 .show(ui)
+@@ -396,7 +397,14 @@ fn number_format(ui: &mut Ui, l: &mut LevelForm, i: usize, styles: &[(String, St
+     }
+     let events = Field::new(word(tl!("Start at:")))
+         .id_salt("start-at")
+-        .show(ui, |ui, _| NumberField::new(word(tl!("Start at:")), Bind::given(Some(f64::from(l.start)))).range(0.0..=32_767.0).show(ui).edit.events)
++        .show(ui, |ui, _| {
++            NumberField::new(word(tl!("Start at:")), Bind::given(Some(f64::from(l.start))))
++                .step_arrows(StepArrows::Trailing)
++                .range(0.0..=32_767.0)
++                .show(ui)
++                .edit
++                .events
++        })
+         .inner
+         .unwrap_or_default();
+     if let Some(v) = edited(&events) {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_notes.rs b/crates/ui-egui/src/dialogs/dialogs_notes.rs
+index fe8682b..bd3c4d2 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_notes.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_notes.rs
+@@ -14,7 +14,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -175,6 +175,7 @@ impl WordForm for NoteForm {
+                 Field::new(Label::from(tl!("Start at:").to_string())).show(ui, |ui, _| {
+                     if let Some(v) = self.start.get_mut(k) {
+                         let out = NumberField::new(Label::from(tl!("Start at:").to_string()), Bind::given(Some(f64::from(*v))))
++                            .step_arrows(StepArrows::Trailing)
+                             .range(1.0..=MAX_START)
+                             .show(ui);
+                         if let Some(Some(n)) = out.value().copied() {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/index.rs b/crates/ui-egui/src/dialogs/dialogs_refs/index.rs
+index a40548d..6ab19c8 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/index.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/index.rs
+@@ -12,7 +12,7 @@ use craft::ui::patterns::form_dialogs::{FormButtons, FormCx};
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::sections::{DialogRole, FooterButton, Section};
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -125,7 +125,7 @@ impl WordForm for IndexForm {
+             self.kind = kind;
+         }
+         let columns = labelled(ui, Label::from(tl!("Columns:").to_string()), |name, ui| {
+-            NumberField::new(name, Bind::given(Some(f64::from(self.columns)))).range(1.0..=4.0).show(ui)
++            NumberField::new(name, Bind::given(Some(f64::from(self.columns)))).step_arrows(StepArrows::Trailing).range(1.0..=4.0).show(ui)
+         });
+         if let Some(Some(n)) = columns.and_then(|out| out.edit.value().cloned()) {
+             self.columns = n.round().clamp(1.0, 4.0) as u32;
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs b/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
+index a4d9f74..de5b2af 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
+@@ -10,7 +10,7 @@ use craft::ui::list::{List, ListRow};
+ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::Label;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -161,6 +161,7 @@ impl WordForm for TocForm {
+             .sizing(Sizing::Content)
+             .show(ui, |ui, _| {
+                 NumberField::new(title.clone(), Bind::given(Some(f64::from(self.levels))))
++                    .step_arrows(StepArrows::Trailing)
+                     .range(1.0..=9.0)
+                     .sizing(Sizing::Content)
+                     .show(ui)
+@@ -265,7 +266,15 @@ impl WordForm for TocOptionsForm {
+                 // Level 0 (not in the table) is the empty box.
+                 let value = (*level > 0).then(|| f64::from(*level));
+                 let typed = Field::new(name.clone())
+-                    .show(ui, |ui, _| NumberField::new(name.clone(), Bind::given(value)).range(1.0..=9.0).show(ui).edit.value().cloned())
++                    .show(ui, |ui, _| {
++                        NumberField::new(name.clone(), Bind::given(value))
++                            .step_arrows(StepArrows::Trailing)
++                            .range(1.0..=9.0)
++                            .show(ui)
++                            .edit
++                            .value()
++                            .cloned()
++                    })
+                     .inner
+                     .flatten();
+                 if let Some(typed) = typed {
+diff --git a/crates/ui-egui/src/dialogs/font.rs b/crates/ui-egui/src/dialogs/font.rs
+index 13c5c42..59d1fb8 100644
+--- a/crates/ui-egui/src/dialogs/font.rs
++++ b/crates/ui-egui/src/dialogs/font.rs
+@@ -14,7 +14,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::runtime::env::{Label, UnitKind};
+ use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+ use craft::ui::style::SurfaceKind;
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -482,7 +482,11 @@ impl WordForm for FontForm {
+                 let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
+                 font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
+                 Text::new(Label::from(tl!("Size:"))).show(ui);
+-                NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
++                NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size))
++                    .step_arrows(StepArrows::Trailing)
++                    .unit_kind(UnitKind::Points)
++                    .range(1.0..=1638.0)
++                    .show(ui);
+                 Text::new(Label::from(tl!("Font color:"))).show(ui);
+                 let face = if dark_paper(self.paper.unwrap_or(Rgb(255, 255, 255))) {
+                     craft::theme::Srgba::rgb(1.0, 1.0, 1.0)
+@@ -496,6 +500,7 @@ impl WordForm for FontForm {
+                 }
+                 Text::new(Label::from(tl!("Spacing (pt):"))).show(ui);
+                 NumberField::new(Label::from(tl!("Spacing (pt):")), Bind::bound(&mut self.spacing))
++                    .step_arrows(StepArrows::Trailing)
+                     .unit_kind(UnitKind::Points)
+                     .range(-20.0..=20.0)
+                     .show(ui);
+@@ -507,6 +512,7 @@ impl WordForm for FontForm {
+                 }
+                 Row::new().show(ui, |ui, _| {
+                     NumberField::new(Label::from(tl!("Points and above")), Bind::bound(&mut self.kern_at))
++                        .step_arrows(StepArrows::Trailing)
+                         .unit_kind(UnitKind::Points)
+                         .range(1.0..=1638.0)
+                         .enabled(on)
+diff --git a/crates/ui-egui/src/dialogs/forms.rs b/crates/ui-egui/src/dialogs/forms.rs
+index 1fff497..98d346f 100644
+--- a/crates/ui-egui/src/dialogs/forms.rs
++++ b/crates/ui-egui/src/dialogs/forms.rs
+@@ -17,7 +17,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+ use craft::ui::sections::Section;
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ 
+ use super::host::{Asks, WordForm, captioned, labelled, open_form};
+ 
+@@ -464,7 +464,12 @@ fn mixed_check(ui: &mut Ui, id: &'static str, label: String, key: &str, value: &
+ fn length(ui: &mut Ui, id: &'static str, label: String, value: &mut f32, (lo, hi): (f32, f32), units: LengthUnits, enabled: bool) {
+     let mut points = Some(f64::from(*value));
+     labelled(ui, Label::from(label), |name, ui| {
+-        NumberField::length(name, Bind::bound(&mut points), units).id_salt(id).range(f64::from(lo)..=f64::from(hi)).enabled(enabled).show(ui)
++        NumberField::length(name, Bind::bound(&mut points), units)
++            .step_arrows(StepArrows::Trailing)
++            .id_salt(id)
++            .range(f64::from(lo)..=f64::from(hi))
++            .enabled(enabled)
++            .show(ui)
+     });
+     if let Some(next) = points {
+         *value = next as f32;
+diff --git a/crates/ui-egui/src/dialogs/merge_dialogs.rs b/crates/ui-egui/src/dialogs/merge_dialogs.rs
+index eb0a05d..353263f 100644
+--- a/crates/ui-egui/src/dialogs/merge_dialogs.rs
++++ b/crates/ui-egui/src/dialogs/merge_dialogs.rs
+@@ -11,7 +11,7 @@ use craft::ui::patterns::form_dialogs::{FormButtons, FormCx, HostedReport, Repor
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::table::Table;
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ 
+@@ -281,8 +281,11 @@ impl WordForm for MergeRecordsForm {
+         let (from, to) = (self.from, self.to);
+         let (from, to) = ui
+             .horizontal(|ui| {
+-                let from = NumberField::new(tl!("From:"), Bind::given(from)).show(ui).value().copied();
+-                let to = labelled(ui, tl!("To:"), |name, ui| NumberField::new(name, Bind::given(to)).show(ui).value().copied()).flatten();
++                let from = NumberField::new(tl!("From:"), Bind::given(from)).step_arrows(StepArrows::Trailing).show(ui).value().copied();
++                let to = labelled(ui, tl!("To:"), |name, ui| {
++                    NumberField::new(name, Bind::given(to)).step_arrows(StepArrows::Trailing).show(ui).value().copied()
++                })
++                .flatten();
+                 (from, to)
+             })
+             .inner;
+diff --git a/crates/ui-egui/src/dialogs/phonetic.rs b/crates/ui-egui/src/dialogs/phonetic.rs
+index 5e810b6..8287351 100644
+--- a/crates/ui-egui/src/dialogs/phonetic.rs
++++ b/crates/ui-egui/src/dialogs/phonetic.rs
+@@ -8,7 +8,7 @@ use craft::ui::patterns::form_dialogs::FormCx;
+ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::{Label, UnitKind};
+ use craft::ui::sections::{DialogRole, FooterButton};
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -83,12 +83,17 @@ impl WordForm for PhoneticForm {
+         });
+         Field::new(Label::from(tl!("Offset (pt):"))).show(ui, |ui, _| {
+             NumberField::new(Label::from(tl!("Offset (pt):")), Bind::bound(&mut self.offset))
++                .step_arrows(StepArrows::Trailing)
+                 .unit_kind(UnitKind::Points)
+                 .range(-100.0..=100.0)
+                 .show(ui);
+         });
+         Field::new(Label::from(tl!("Size (pt):"))).show(ui, |ui, _| {
+-            NumberField::new(Label::from(tl!("Size (pt):")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=200.0).show(ui);
++            NumberField::new(Label::from(tl!("Size (pt):")), Bind::bound(&mut self.size))
++                .step_arrows(StepArrows::Trailing)
++                .unit_kind(UnitKind::Points)
++                .range(1.0..=200.0)
++                .show(ui);
+         });
+         true
+     }
+diff --git a/crates/ui-egui/src/dialogs/style_forms.rs b/crates/ui-egui/src/dialogs/style_forms.rs
+index 6abe932..f96f962 100644
+--- a/crates/ui-egui/src/dialogs/style_forms.rs
++++ b/crates/ui-egui/src/dialogs/style_forms.rs
+@@ -16,7 +16,7 @@ use craft::ui::pickers::Select;
+ use craft::ui::runtime::env::UnitKind;
+ use craft::ui::sections::Section;
+ use craft::ui::tabs::{Tab, TabKind, TabStrip};
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::{Context, Ui};
+ use serde_json::{Value, json};
+ use wordcraft_geom::Unit;
+@@ -307,8 +307,9 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
+             });
+             // The form keeps a number; a cleared box leaves the value as it was.
+             let mut size = Some(form.size);
+-            Field::new(label(tl!("Size:")))
+-                .show(ui, |ui, _| NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).range(1.0..=1638.0).step(0.5).show(ui));
++            Field::new(label(tl!("Size:"))).show(ui, |ui, _| {
++                NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).step_arrows(StepArrows::Trailing).range(1.0..=1638.0).step(0.5).show(ui)
++            });
+             Field::new(label(tl!("Color:"))).show(ui, |ui, _| TextField::new(label(tl!("Color:")), Bind::bound(&mut form.color)).show(ui));
+             form.size = size.unwrap_or(form.size);
+             Row::new().show(ui, |ui, _| {
+@@ -327,13 +328,25 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
+             let (mut left, mut right, mut first) = (Some(form.left), Some(form.right), Some(form.first));
+             Section::fixed(label(tl!("Indentation"))).show(ui, |ui, _| {
+                 Field::new(label(tl!("Left:"))).show(ui, |ui, _| {
+-                    NumberField::length(label(tl!("Left:")), Bind::bound(&mut left), lengths).range(-792.0..=1584.0).id_salt("left").show(ui);
++                    NumberField::length(label(tl!("Left:")), Bind::bound(&mut left), lengths)
++                        .step_arrows(StepArrows::Trailing)
++                        .range(-792.0..=1584.0)
++                        .id_salt("left")
++                        .show(ui);
+                 });
+                 Field::new(label(tl!("Right:"))).show(ui, |ui, _| {
+-                    NumberField::length(label(tl!("Right:")), Bind::bound(&mut right), lengths).range(-792.0..=1584.0).id_salt("right").show(ui);
++                    NumberField::length(label(tl!("Right:")), Bind::bound(&mut right), lengths)
++                        .step_arrows(StepArrows::Trailing)
++                        .range(-792.0..=1584.0)
++                        .id_salt("right")
++                        .show(ui);
+                 });
+                 Field::new(label(tl!("First line:"))).show(ui, |ui, _| {
+-                    NumberField::length(label(tl!("First line:")), Bind::bound(&mut first), lengths).range(-792.0..=1584.0).id_salt("first").show(ui);
++                    NumberField::length(label(tl!("First line:")), Bind::bound(&mut first), lengths)
++                        .step_arrows(StepArrows::Trailing)
++                        .range(-792.0..=1584.0)
++                        .id_salt("first")
++                        .show(ui);
+                 });
+             });
+             form.left = left.unwrap_or(form.left);
+@@ -343,6 +356,7 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
+             Section::fixed(label(tl!("Spacing"))).show(ui, |ui, _| {
+                 Field::new(label(tl!("Before:"))).show(ui, |ui, _| {
+                     NumberField::new(label(tl!("Before:")), Bind::bound(&mut before))
++                        .step_arrows(StepArrows::Trailing)
+                         .unit_kind(UnitKind::Points)
+                         .range(0.0..=1584.0)
+                         .id_salt("before")
+@@ -350,6 +364,7 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
+                 });
+                 Field::new(label(tl!("After:"))).show(ui, |ui, _| {
+                     NumberField::new(label(tl!("After:")), Bind::bound(&mut after))
++                        .step_arrows(StepArrows::Trailing)
+                         .unit_kind(UnitKind::Points)
+                         .range(0.0..=1584.0)
+                         .id_salt("after")
+diff --git a/crates/ui-egui/src/format_shape.rs b/crates/ui-egui/src/format_shape.rs
+index cf84e08..6c84871 100644
+--- a/crates/ui-egui/src/format_shape.rs
++++ b/crates/ui-egui/src/format_shape.rs
+@@ -24,7 +24,7 @@ use craft::ui::popover::Popover;
+ use craft::ui::runtime::env::{Label, UnitKind};
+ use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
+ use craft::ui::sections::{HeaderStrength, Section};
+-use craft::ui::text::NumberField;
++use craft::ui::text::{NumberField, StepArrows};
+ use egui::{Ui, pos2};
+ use serde_json::json;
+ use wordcraft_doc::Rgb;
+@@ -368,6 +368,7 @@ fn line_section(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], line: &CurrentLin
+         let mut width_events = EditEvents::new();
+         Field::new(tl!("Width")).id_salt("format_shape.line_width").show(ui, |ui, _| {
+             width_events = NumberField::new(tl!("Width"), Bind::given(Some(f64::from(line.width))))
++                .step_arrows(StepArrows::Trailing)
+                 .unit_kind(UnitKind::Points)
+                 .range(0.25..=72.0)
+                 .step(0.25)
+@@ -437,6 +438,7 @@ fn layout_section(app: &mut WordApp, ui: &mut Ui, layout: &CurrentLayout) {
+         let mut events = EditEvents::new();
+         Field::new(label).id_salt(id_salt).show(ui, |ui, _| {
+             events = NumberField::new(label, Bind::given(Some(f64::from(value))))
++                .step_arrows(StepArrows::Trailing)
+                 .unit_kind(UnitKind::Points)
+                 .range(1.0..=4000.0)
+                 .commit_decimals(1)
+@@ -454,6 +456,7 @@ fn layout_section(app: &mut WordApp, ui: &mut Ui, layout: &CurrentLayout) {
+     let mut rot_events = EditEvents::new();
+     Field::new(tl!("Rotation")).id_salt("format_shape.rotation").show(ui, |ui, _| {
+         rot_events = NumberField::new(tl!("Rotation"), Bind::given(Some(f64::from(layout.rotation))))
++            .step_arrows(StepArrows::Trailing)
+             .unit_kind(UnitKind::Degrees)
+             .range(0.0..=360.0)
+             .commit_decimals(1)
+@@ -659,7 +662,12 @@ fn gradient(app: &mut WordApp, ui: &mut Ui, g: &Gradient) {
+         let mut out = None;
+         Field::new(tl!("Angle")).show(ui, |ui, _| {
+             out = Some(
+-                NumberField::new(tl!("Angle"), Bind::given(Some(f64::from(angle)))).range(0.0..=359.9).unit_kind(UnitKind::Degrees).show(ui).edit,
++                NumberField::new(tl!("Angle"), Bind::given(Some(f64::from(angle))))
++                    .step_arrows(StepArrows::Trailing)
++                    .range(0.0..=359.9)
++                    .unit_kind(UnitKind::Degrees)
++                    .show(ui)
++                    .edit,
+             );
+         });
+         if let Some(edit) = out {
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3850691..534c570 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -78,12 +78,14 @@ pub mod table_mouse;
+ pub mod table_pen;
+ pub mod table_resize;
+ pub mod theme;
++pub mod touch_scroll;
+ mod undo_marks;
+ pub mod updates_ui;
+ pub mod widgets;
+ pub mod window_geometry;
+ mod window_ui;
+ mod windows;
++pub use windows::MAIN_WINDOW;
+ pub mod wordart_menus;
+ pub mod zotero;
+ 
+@@ -434,6 +436,10 @@ pub struct WordApp {
+     pub(crate) command_catalog_mac: bool,
+     /// The interface language the catalog's labels were translated into: rebuilt when it changes.
+     pub(crate) command_catalog_lang: &'static str,
++    /// The keys of the symbol commands the catalog was built with.
++    pub(crate) command_catalog_symbols: Vec<String>,
++    /// The `insert.symbol` parameters whose shortcut Customize Keyboard was opened to set.
++    pub(crate) symbol_key_target: Option<Value>,
+     /// The session's key overrides, kept as one `Arc` while they do not change: the runtime
+     /// rebuilds its keymap when the `Arc` it is handed changes ([`WordApp::overrides`]).
+     pub(crate) key_overrides: std::sync::Arc<craft::keymap::Overrides>,
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index b910670..84d8fd1 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -19,7 +19,7 @@ use craft::ui::runtime::memory::Remember;
+ #[cfg(not(target_arch = "wasm32"))]
+ use craft::ui::runtime::windows::WindowHost;
+ use craft::ui::style::TypeRole;
+-use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick, TextField};
++use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick, StepArrows, TextField};
+ use egui::Ui;
+ use serde_json::{Value, json};
+ use wordcraft_engine::cmd::options::{MAX_INITIALS_CHARS, MAX_WORD_CHARS, PANES};
+@@ -256,6 +256,8 @@ impl<'a> OptionsModel<'a> {
+                 ("general.darkPage", Bool(view.dark_mode)),
+                 ("general.showCommunity", Bool(ui.show_discord)),
+                 ("general.showShare", Bool(ui.show_share)),
++                ("general.ribbonHover", Bool(ui.ribbon_hover)),
++                ("general.ribbonHoverDelay", Int(i64::from(ui.ribbon_hover_delay))),
+                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
+                 ("general.startScreen", Bool(ui.start_screen)),
+                 ("general.initials", Text(String::new())),
+@@ -357,6 +359,14 @@ impl PreferencesModel for OptionsModel<'_> {
+                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
+                         b("general.showCommunity", tl!("Show the community button in the title bar"), app.ui.show_discord),
+                         b("general.showShare", tl!("Show the Share button beside the ribbon tabs"), app.ui.show_share),
++                        b("general.ribbonHover", tl!("Show the collapsed ribbon when the pointer rests on a tab"), app.ui.ribbon_hover)
++                            .help(tl!("Collapse the ribbon with Ctrl+F1 or by double-clicking a tab. It goes away again when the pointer leaves it.")),
++                        RowSpec::new(
++                            "general.ribbonHoverDelay",
++                            tl!("Delay before it shows (thousandths of a second):"),
++                            RowKind::int(i64::from(app.ui.ribbon_hover_delay), 0..=3000),
++                        )
++                        .enabled(app.ui.ribbon_hover),
+                         b(
+                             "general.fontDownloadNotice",
+                             tl!("Tell me when a document's missing fonts can be downloaded"),
+@@ -671,6 +681,8 @@ impl PreferencesModel for OptionsModel<'_> {
+             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
+             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
+             ("general.showShare", Bool(v)) => self.app.ui.show_share = v,
++            ("general.ribbonHover", Bool(v)) => self.app.ui.ribbon_hover = v,
++            ("general.ribbonHoverDelay", Int(n)) => self.app.ui.ribbon_hover_delay = n.clamp(0, 3000) as u32,
+             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
+             ("general.darkPage", Bool(v)) => self.run("view.darkMode", json!({"value": v})),
+             ("general.startScreen", Bool(v)) => self.run("ui.startScreen", json!({"value": v})),
+@@ -934,6 +946,7 @@ impl OptionsModel<'_> {
+             },
+             |ui| {
+                 NumberField::named(tl!("Interface size:"), Bind::given(current))
++                    .step_arrows(StepArrows::Trailing)
+                     .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
+                     .step(1.0)
+                     .stepper(move |from, notches, scale| {
+diff --git a/crates/ui-egui/src/panes.rs b/crates/ui-egui/src/panes.rs
+index 2aca8f5..0d4c5ab 100644
+--- a/crates/ui-egui/src/panes.rs
++++ b/crates/ui-egui/src/panes.rs
+@@ -17,6 +17,7 @@ mod host;
+ mod inspector;
+ mod nav;
+ mod nav_find;
++mod reviewing;
+ mod side;
+ mod state;
+ 
+@@ -35,6 +36,7 @@ pub(crate) use inspector::describe_format_change;
+ use inspector::inspector;
+ use nav::nav;
+ pub(crate) use nav::results_match;
++pub(crate) use reviewing::Reviewing;
+ use side::{clipboard, styles};
+ pub(crate) use state::float_rect;
+ #[cfg(test)]
+@@ -57,6 +59,7 @@ pub enum Pane {
+     RestrictEditing,
+     Proofing,
+     Comments,
++    Reviewing,
+ }
+ 
+ impl Pane {
+@@ -73,6 +76,7 @@ impl Pane {
+             Self::RestrictEditing => "Restrict Editing",
+             Self::Proofing => "Proofing",
+             Self::Comments => "Comments",
++            Self::Reviewing => "Reviewing Pane",
+         }
+     }
+ 
+@@ -91,6 +95,7 @@ impl Pane {
+             Self::RestrictEditing => (PaneEdge::End, 270.0),
+             Self::Proofing => (PaneEdge::End, 400.0),
+             Self::Comments => (PaneEdge::End, 290.0),
++            Self::Reviewing => (PaneEdge::Start, 300.0),
+         }
+     }
+ 
+@@ -124,10 +129,11 @@ impl Pane {
+             Self::RestrictEditing => "restrictEditing",
+             Self::Proofing => "proofing",
+             Self::Comments => "comments",
++            Self::Reviewing => "reviewing",
+         }
+     }
+ 
+-    const ALL: [Self; 11] = [
++    const ALL: [Self; 12] = [
+         Self::SmartArtText,
+         Self::Navigation,
+         Self::Clipboard,
+@@ -139,6 +145,7 @@ impl Pane {
+         Self::RestrictEditing,
+         Self::Proofing,
+         Self::Comments,
++        Self::Reviewing,
+     ];
+ 
+     fn from_key(key: &str) -> Option<Self> {
+@@ -157,13 +164,14 @@ impl Pane {
+             Self::AltText => Some("view.altTextPane"),
+             Self::FormatShape => Some("view.formatShapePane"),
+             Self::Comments => Some("view.commentsPane"),
+-            Self::RestrictEditing | Self::Proofing => None,
++            Self::RestrictEditing | Self::Proofing | Self::Reviewing => None,
+         }
+     }
+ }
+ 
+ /// Draws the body of `pane`. The pane area scrolls it, so no body brings a scroll area of its own.
+ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
++    crate::touch_scroll::area(ui, ui.clip_rect());
+     match pane {
+         Pane::SmartArtText => crate::dialogs_smart_art::text_pane(app, ui),
+         Pane::Navigation => nav(app, ui),
+@@ -176,6 +184,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
+         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
+         Pane::Proofing => crate::proofing_pane::show(app, ui),
+         Pane::Comments => comments(app, ui),
++        Pane::Reviewing => reviewing::show(app, ui),
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/panes/host.rs b/crates/ui-egui/src/panes/host.rs
+index 68344fe..b609106 100644
+--- a/crates/ui-egui/src/panes/host.rs
++++ b/crates/ui-egui/src/panes/host.rs
+@@ -117,6 +117,7 @@ fn close(app: &mut WordApp, pane: Pane) {
+             let _ = app.run(id, json!({"value": false}));
+         }
+         None if pane == Pane::Proofing => app.spelling_review = None,
++        None if pane == Pane::Reviewing => app.chrome.reviewing.open = false,
+         None => app.restrict.open = false,
+     }
+ }
+diff --git a/crates/ui-egui/src/panes/reviewing.rs b/crates/ui-egui/src/panes/reviewing.rs
+new file mode 100644
+index 0000000..6013ba3
+--- /dev/null
++++ b/crates/ui-egui/src/panes/reviewing.rs
+@@ -0,0 +1,219 @@
++//! Review › Reviewing Pane: every tracked change, additions too, and every comment, in reading order. A click goes to
++//! one in the document; the buttons over the list move through the changes and accept or reject the one selected.
++
++use craft::behavior::keyed;
++use craft::keymap::CommandRef;
++use craft::ui::buttons::Button;
++use craft::ui::contract::{ActivateOn, CollectionEvent, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
++use craft::ui::display::Text;
++use craft::ui::layout_components::{Row, Stack};
++use craft::ui::list::{List, ListRow};
++use egui::Ui;
++use serde_json::{Value, json};
++use wordcraft_doc::Pos;
++use wordcraft_engine::cmd::parse_pos;
++
++use crate::WordApp;
++use crate::i18n::fmt;
++
++/// The pane's state, kept with the window's other parts.
++#[derive(Default)]
++pub(crate) struct Reviewing {
++    pub(crate) open: bool,
++    /// What was listed last, for the document and edit it was read from.
++    listed: Option<((u64, u64), Listed)>,
++}
++
++#[derive(Clone, Default)]
++struct Listed {
++    items: std::rc::Rc<Vec<Item>>,
++    added: usize,
++    deleted: usize,
++    other: usize,
++    comments: usize,
++}
++
++struct Item {
++    what: String,
++    who: String,
++    text: String,
++    /// What a click selects.
++    from: Pos,
++    to: Pos,
++}
++
++/// Longer lists scroll in a box of their own, which draws only the rows in view.
++const WHOLE: usize = 60;
++const ROWS_SHOWN: u16 = 14;
++/// Letters of a change shown.
++const LETTERS: usize = 240;
++
++fn shown_text(text: &str) -> String {
++    let text = text.trim_end_matches('\n').replace('\n', " ¶ ");
++    let mut short: String = text.chars().take(LETTERS).collect();
++    if text.chars().nth(LETTERS).is_some() {
++        short.push('…');
++    }
++    if short.trim().is_empty() { tl!("(paragraph mark or space)").to_string() } else { short }
++}
++
++fn who(author: &str, when: &str) -> String {
++    let author = if author.trim().is_empty() { tl!("Author") } else { author };
++    if when.is_empty() { author.to_string() } else { format!("{author}, {when}") }
++}
++
++fn read(app: &mut WordApp) -> Listed {
++    let mut listed = Listed::default();
++    let mut items = Vec::new();
++    let changes = app.session.run("review.changes", &json!({})).unwrap_or_default();
++    for change in changes.as_array().into_iter().flatten() {
++        let (Some(from), Some(to)) = (parse_pos(&change["start"]), parse_pos(&change["end"])) else { continue };
++        let kind = change["kind"].as_str().unwrap_or_default();
++        let what = match kind {
++            "insert" => tl!("Inserted"),
++            "delete" => tl!("Deleted"),
++            "moveFrom" => tl!("Moved from"),
++            "moveTo" => tl!("Moved to"),
++            "format" => tl!("Formatted"),
++            "cellMerge" => tl!("Merged cells"),
++            "cellSplit" => tl!("Split cells"),
++            _ => tl!("Changed"),
++        };
++        match kind {
++            "insert" => listed.added += 1,
++            "delete" => listed.deleted += 1,
++            _ => listed.other += 1,
++        }
++        let rev = change["rev"].as_u64().and_then(|n| app.session.doc.revisions.get(usize::try_from(n).ok()?));
++        let who = rev.map(|r| who(&r.author, &crate::local_time::revision_time(r))).unwrap_or_default();
++        let mut text = shown_text(change["text"].as_str().unwrap_or_default());
++        if kind == "format"
++            && let Some(how) = change["description"].as_str().filter(|how| !how.is_empty())
++        {
++            text = format!("{how}: {text}");
++        }
++        items.push(Item { what: what.to_string(), who, text, from, to });
++    }
++    let comments = app.session.run("review.comments", &json!({})).unwrap_or_default();
++    for comment in comments.as_array().into_iter().flatten() {
++        let Some(at) = parse_pos(&comment["anchor"]) else { continue };
++        let when = comment["id"].as_u64().and_then(|id| app.session.doc.comments.get(&u32::try_from(id).ok()?)).map(crate::local_time::comment_time);
++        listed.comments += 1;
++        items.push(Item {
++            what: if comment["parent"].is_null() { tl!("Comment") } else { tl!("Reply") }.to_string(),
++            who: who(comment["author"].as_str().unwrap_or_default(), &when.unwrap_or_default()),
++            text: shown_text(comment["text"].as_str().unwrap_or_default()),
++            from: at.clone(),
++            to: at,
++        });
++    }
++    let stories = app.session.doc.shown_stories();
++    items.sort_by_cached_key(|item| (stories.iter().position(|s| *s == item.from.story), item.from.clone()));
++    listed.items = std::rc::Rc::new(items);
++    listed
++}
++
++/// Draws the pane's body.
++pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
++    let now = (app.session.document_id(), app.session.rev());
++    let listed = match app.chrome.reviewing.listed.take().filter(|(at, _)| *at == now) {
++        Some((_, listed)) => listed,
++        None => read(app),
++    };
++    app.chrome.reviewing.listed = Some((now, listed.clone()));
++    let items = listed.items;
++    if items.is_empty() {
++        Text::new(tl!("There are no tracked changes or comments in this document.")).show(ui);
++        return;
++    }
++    let mut picked = None;
++    Stack::new().show(ui, |ui, _| {
++        let count = |n: usize| n.to_string();
++        Text::new(fmt(
++            tl!("Insertions: {added}. Deletions: {deleted}. Other changes: {other}. Comments: {comments}."),
++            &[
++                ("added", &count(listed.added)),
++                ("deleted", &count(listed.deleted)),
++                ("other", &count(listed.other)),
++                ("comments", &count(listed.comments)),
++            ],
++        ))
++        .show(ui);
++        Row::new().gap(Gap::Tight).show(ui, |ui, _| {
++            Button::command(CommandRef::new("review.previousChange")).label(tl!("Previous").to_string()).show(ui);
++            Button::command(CommandRef::new("review.nextChange")).label(tl!("Next").to_string()).show(ui);
++        });
++        Row::new().gap(Gap::Tight).show(ui, |ui, _| {
++            Button::command(CommandRef::with_params("review.accept", json!({"next": true}))).label(tl!("Accept").to_string()).show(ui);
++            Button::command(CommandRef::with_params("review.reject", json!({"next": true}))).label(tl!("Reject").to_string()).show(ui);
++        });
++        let positions: Vec<usize> = (0..items.len()).collect();
++        let source = keyed(&positions, |at: &usize| *at);
++        let mut list = List::<usize>::new(tl!("Changes and comments")).select(SelectMode::None).activate(ActivateOn::Click);
++        list = if items.len() > WHOLE { list.max_rows(ROWS_SHOWN) } else { list.natural_height(true) };
++        let out = list.show_items(ui, &source, &mut |at, _| {
++            let Some(item) = items.get(*at) else { return ListRow::new(String::new()) };
++            ListRow::new(item.what.clone()).detail(item.who.clone()).lines(item.text.clone())
++        });
++        for event in &out.events {
++            if let CollectionEvent::Activate(at) = event {
++                picked = Some(*at);
++            }
++        }
++    });
++    if let Some(item) = picked.and_then(|at| items.get(at)) {
++        let pos = |p: &Pos| serde_json::to_value(p).unwrap_or(Value::Null);
++        let _ = app.run("select.range", json!({"anchor": pos(&item.from), "focus": pos(&item.to)}));
++        app.canvas.focus_page(ui.ctx());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use egui_kittest::kittest::Queryable as _;
++    use serde_json::json;
++
++    use crate::WordApp;
++
++    #[test]
++    fn the_ribbons_button_lists_every_change_and_a_click_goes_to_it() {
++        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
++        session.run("text.insert", &json!({"text": "Kept removed"})).unwrap();
++        session.run("review.trackChanges", &json!({"value": true})).unwrap();
++        session.run("text.insert", &json!({"text": " Added words"})).unwrap();
++        session.run("select.range", &json!({"anchor": {"block": 0, "off": 5}, "focus": {"block": 0, "off": 12}})).unwrap();
++        session.run("text.delete", &json!({})).unwrap();
++        session.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}})).unwrap();
++        session.run("review.newComment", &json!({"text": "A remark"})).unwrap();
++        session.run("view.commentsPane", &json!({"value": false})).unwrap();
++        let mut app = WordApp::new(session, crate::Services::default());
++        app.run("ui.tab", json!({"tab": "Review"})).unwrap();
++        let mut h = crate::test_harness::builder().with_size(egui::vec2(1500.0, 900.0)).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            app,
++        );
++        let frames = |h: &mut egui_kittest::Harness<'static, WordApp>| (0..10).for_each(|_| crate::test_harness::frame(h));
++        frames(&mut h);
++        h.get_all_by_label("Reviewing Pane").next().unwrap().click();
++        frames(&mut h);
++        assert!(h.state().chrome.reviewing.open);
++        assert!(h.query_all_by_label("Insertions: 1. Deletions: 1. Other changes: 0. Comments: 1.").next().is_some());
++        let row = |h: &egui_kittest::Harness<'static, WordApp>, what: &str| h.query_all_by_label_contains(what).next().map(|n| n.rect().center());
++        assert!(row(&h, "Deleted").is_some() && row(&h, "Comment").is_some());
++        let at = row(&h, "Inserted").expect("additions are listed");
++        h.event(egui::Event::PointerMoved(at));
++        frames(&mut h);
++        for pressed in [true, false] {
++            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
++            crate::test_harness::frame(&mut h);
++        }
++        frames(&mut h);
++        let (a, b) = h.state().session.sel.ordered();
++        assert_eq!(h.state().session.doc.copy_range(&a, &b).plain_text(), " Added words");
++        assert!(crate::panes::open(h.state()).contains(&crate::panes::Pane::Reviewing));
++    }
++}
+diff --git a/crates/ui-egui/src/panes/state.rs b/crates/ui-egui/src/panes/state.rs
+index 82cbddc..ba127f6 100644
+--- a/crates/ui-egui/src/panes/state.rs
++++ b/crates/ui-egui/src/panes/state.rs
+@@ -58,6 +58,7 @@ pub fn open(app: &WordApp) -> Vec<Pane> {
+         (Pane::RestrictEditing, app.restrict.open),
+         (Pane::Proofing, app.spelling_review.is_some()),
+         (Pane::Comments, v.comments_pane),
++        (Pane::Reviewing, app.chrome.reviewing.open),
+     ]
+     .into_iter()
+     .filter_map(|(pane, shown)| shown.then_some(pane))
+diff --git a/crates/ui-egui/src/prefs.rs b/crates/ui-egui/src/prefs.rs
+index b9156fd..ba7074a 100644
+--- a/crates/ui-egui/src/prefs.rs
++++ b/crates/ui-egui/src/prefs.rs
+@@ -99,6 +99,9 @@ pub struct Prefs {
+     pub show_discord: bool,
+     /// The Share button at the end of the ribbon's tabs.
+     pub show_share: bool,
++    /// Whether a collapsed ribbon drops down when the pointer rests on a tab, and after how many milliseconds.
++    pub ribbon_hover: bool,
++    pub ribbon_hover_delay: u32,
+     /// User name (File › Options) for comments and tracked changes. `None` (no saved name) keeps
+     /// the default; a saved empty name stays empty (#4368).
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -233,6 +236,8 @@ impl Default for Prefs {
+             nav_collapsed: Default::default(),
+             show_discord: true,
+             show_share: true,
++            ribbon_hover: false,
++            ribbon_hover_delay: 400,
+             author: None,
+             language: i18n::AUTO.into(),
+             editing: wordcraft_engine::Prefs::default(),
+diff --git a/crates/ui-egui/src/print_page.rs b/crates/ui-egui/src/print_page.rs
+index a467092..fce0cc7 100644
+--- a/crates/ui-egui/src/print_page.rs
++++ b/crates/ui-egui/src/print_page.rs
+@@ -20,7 +20,7 @@ use craft::ui::pickers::Select;
+ use craft::ui::primitives::HAlign;
+ use craft::ui::runtime::env::Label;
+ use craft::ui::runtime::memory::Remember as _;
+-use craft::ui::text::{NumberField, TextField};
++use craft::ui::text::{NumberField, StepArrows, TextField};
+ use egui::Ui;
+ use serde_json::{Value, json};
+ use wordcraft_layout::DocLayout;
+@@ -354,6 +354,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message:
+     } else {
+         Field::new(tl!("Copies")).id_salt("copies").layout(FieldLayout::Above).show(ui, |ui, _| {
+             let field = NumberField::new(tl!("Copies"), Bind::given(Some(f64::from(print.settings.copies))))
++                .step_arrows(StepArrows::Trailing)
+                 .step(1.0)
+                 .range(1.0..=f64::from(wordcraft_engine::print::MAX_COPIES))
+                 .commit_decimals(0);
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 61023f9..22224a4 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -366,6 +366,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                             ("lowercase", "lower"),
+                             ("UPPERCASE", "upper"),
+                             ("Capitalize Each Word", "title"),
++                            ("Proper Title Case", "proper"),
+                             ("tOGGLE cASE", "toggle"),
+                         ] {
+                             MenuItem::command(CommandRef::with_params("format.changeCase", json!({"mode": mode})))
+diff --git a/crates/ui-egui/src/ribbon/peek.rs b/crates/ui-egui/src/ribbon/peek.rs
+index 01acabe..aeef1db 100644
+--- a/crates/ui-egui/src/ribbon/peek.rs
++++ b/crates/ui-egui/src/ribbon/peek.rs
+@@ -9,7 +9,8 @@ use craft::ui::layout_components::Stack;
+ use craft::ui::menu::Menu;
+ use craft::ui::runtime::inspect::Recorded;
+ use craft::ui::style::SurfaceKind;
+-use egui::{Rect, Sense, Ui, UiBuilder};
++use egui::{Pos2, Rect, Sense, Ui, UiBuilder};
++use serde_json::json;
+ use std::sync::Arc;
+ 
+ use super::{RIBBON_LOOK, RibbonRow, context_menu, custom_groups, tab_body};
+@@ -25,12 +26,25 @@ pub(crate) struct Peek {
+     rect: Option<Rect>,
+     /// Where the tab strip was drawn last: a press there is the strip's own.
+     strip: Option<Rect>,
++    /// Its tabs but File, and where they are.
++    tabs: Vec<(String, Rect)>,
+     /// Their controls, for the keytips.
+     controls: Option<Arc<Recorded>>,
+     /// The right click whose menu is open.
+     menu: Option<RibbonMenuRequest>,
++    /// The pointer resting on a tab dropped them down, so they go when it leaves.
++    by_hover: bool,
++    /// The tab the pointer is on and since when it has rested there; no time once that tab had its turn.
++    resting: Option<(String, Option<f64>)>,
++    /// Since when the pointer has been off groups that go when it leaves.
++    left: Option<f64>,
+ }
+ 
++/// How long the pointer may be off groups it dropped down before they go, in seconds.
++const LEAVE: f64 = 0.35;
++/// A pointer faster than this, in points a second, is on its way somewhere else.
++const PASSING: f32 = 120.0;
++
+ impl Peek {
+     pub(crate) fn is_open(&self) -> bool {
+         self.open
+@@ -46,7 +60,9 @@ impl Peek {
+     }
+ 
+     fn close(&mut self) {
+-        *self = Self { strip: self.strip, ..Self::default() };
++        // The tab under the pointer waits for the pointer to come back to it.
++        let resting = self.resting.take().map(|(tab, _)| (tab, None));
++        *self = Self { strip: self.strip, tabs: std::mem::take(&mut self.tabs), resting, ..Self::default() };
+     }
+ }
+ 
+@@ -73,6 +89,8 @@ pub(super) fn after_strip(app: &mut WordApp, ui: &Ui, marked: &str, out: &Ribbon
+         return;
+     }
+     app.chrome.peek.strip = out.tabs;
++    let element = |id| out.controls.iter().flat_map(|c| &c.elements).find(|e| e.node() == id).map(|e| e.rect);
++    app.chrome.peek.tabs = out.tab_ids.iter().filter(|(tab, _)| tab != "File").filter_map(|(tab, id)| Some((tab.clone(), element(*id)?))).collect();
+     if !possible(app) {
+         app.chrome.peek.close();
+         return;
+@@ -92,13 +110,79 @@ pub(super) fn after_strip(app: &mut WordApp, ui: &Ui, marked: &str, out: &Ribbon
+         let place = out.controls.iter().flat_map(|c| &c.elements).find(|e| Some(e.node()) == node).map(|e| e.rect);
+         let click = ui.ctx().input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+         if place.zip(click).is_some_and(|(place, at)| place.contains(at)) {
+-            app.chrome.peek.close();
++            // Groups the pointer dropped down stay after a click on their tab; the next click puts them away.
++            if !std::mem::take(&mut app.chrome.peek.by_hover) {
++                app.chrome.peek.close();
++            }
+             app.canvas.focus_page_after_pass();
+             ui.ctx().request_repaint();
+         }
+     }
+ }
+ 
++/// File › Options › General: the pointer resting on a tab drops its groups down, and they go when it leaves them.
++/// The strip is not drawn anew in every pass, so this has the places of its tabs from when it last was.
++fn hover(app: &mut WordApp, ui: &Ui) {
++    let ctx = ui.ctx();
++    if ui.is_sizing_pass() {
++        return;
++    }
++    if !app.ui.ribbon_hover || !possible(app) {
++        (app.chrome.peek.resting, app.chrome.peek.by_hover) = (None, false);
++        return;
++    }
++    let (now, at, speed, held) = ctx.input(|i| (i.time, i.pointer.latest_pos(), i.pointer.velocity().length(), i.pointer.any_down()));
++    let plain = |at: Pos2| ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background);
++    let tab = at.filter(|at| plain(*at)).and_then(|at| app.chrome.peek.tabs.iter().find(|(_, rect)| rect.contains(at)).map(|(tab, _)| tab.clone()));
++    // Nothing else is open that the pointer or the keys belong to.
++    let free = !held && app.escape_free && !app.keytips_active;
++    match tab {
++        None => app.chrome.peek.resting = None,
++        Some(tab) => {
++            let resting = app.chrome.peek.resting.take().filter(|(t, _)| *t == tab);
++            let since = resting.map_or(Some(now), |(_, since)| since);
++            let shown = app.chrome.peek.open && app.ui.tab == tab;
++            let since = match since {
++                // Its groups are down, or the mouse is only passing: the rest starts over.
++                Some(_) if speed > PASSING || !free => Some(now),
++                since => since,
++            };
++            let left = since.map(|since| f64::from(app.ui.ribbon_hover_delay) / 1000.0 - (now - since));
++            let turn = free && !shown && speed <= PASSING && left.is_some_and(|left| left <= 0.0);
++            app.chrome.peek.resting = Some((tab.clone(), since.filter(|_| !turn && !shown)));
++            if turn {
++                let by_hover = !app.chrome.peek.open || app.chrome.peek.by_hover;
++                if tab != app.ui.tab {
++                    let _ = app.run("ui.tab", json!({"tab": tab}));
++                }
++                open(app);
++                app.chrome.peek.by_hover = by_hover;
++                ctx.request_repaint();
++            } else if let Some(left) = left.filter(|_| !shown) {
++                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.clamp(0.016, 3.0)));
++            }
++        }
++    }
++    let peek = &app.chrome.peek;
++    if !peek.open || !peek.by_hover {
++        return;
++    }
++    // A field on the ribbon being typed in, a menu of the ribbon, or a drag keeps the groups down.
++    let busy = !free || peek.menu.is_some() || !(app.canvas.focused(ctx) || ctx.memory(|m| m.focused().is_none()));
++    let near = at.is_some_and(|at| !plain(at) || peek.strip.is_some_and(|r| r.contains(at)) || peek.rect.is_none_or(|r| r.expand(6.0).contains(at)));
++    if busy || near {
++        app.chrome.peek.left = None;
++        return;
++    }
++    let left = *app.chrome.peek.left.get_or_insert(now);
++    if now - left >= LEAVE {
++        app.chrome.peek.close();
++        ctx.request_repaint();
++    } else {
++        ctx.request_repaint_after(std::time::Duration::from_secs_f64((LEAVE - (now - left)).max(0.016)));
++    }
++}
++
+ /// Whether this pass's input is meant for something other than the groups: a press off them (their own menus lie on
+ /// layers above the window's), or typing on the page.
+ fn dismissed(app: &WordApp, ui: &Ui) -> bool {
+@@ -128,6 +212,7 @@ pub(crate) fn take_escape(app: &mut WordApp) -> bool {
+ 
+ /// Draws the groups over the top of `room`, the page area, after the page itself.
+ pub(crate) fn show_over(app: &mut WordApp, ui: &mut Ui, room: Rect) {
++    hover(app, ui);
+     if !app.chrome.peek.open {
+         return;
+     }
+@@ -343,6 +428,61 @@ mod tests {
+         assert!(open(&h), "a pick from its menu is not a click off it");
+     }
+ 
++    fn glide(h: &mut Rig, at: Pos2) {
++        h.event(Event::PointerMoved(at));
++        crate::test_harness::frames(h, 1);
++    }
++
++    #[test]
++    fn a_pointer_resting_on_a_tab_drops_it_down_and_one_passing_by_does_not() {
++        let mut h = rig();
++        let (home, insert) = (tab(&h, "Home"), tab(&h, "Insert"));
++        glide(&mut h, home);
++        crate::test_harness::frames(&mut h, 60);
++        assert!(!open(&h), "off unless asked for");
++
++        h.state_mut().ui.ribbon_hover = true;
++        // Up from the page, over a tab, to the title bar: 400 points a second.
++        for step in 0..30 {
++            glide(&mut h, pos2(insert.x, 200.0 - 6.5 * step as f32));
++        }
++        crate::test_harness::frames(&mut h, 60);
++        assert!(!open(&h), "passing over a tab does nothing");
++
++        glide(&mut h, insert);
++        crate::test_harness::frames(&mut h, 15);
++        assert!(!open(&h), "a quarter of a second is less than the delay");
++        crate::test_harness::frames(&mut h, 30);
++        assert!(open(&h) && h.state().ui.tab == "Insert", "then its groups show");
++        glide(&mut h, home);
++        crate::test_harness::frames(&mut h, 50);
++        assert!(open(&h) && h.state().ui.tab == "Home", "and another tab's, after its own rest");
++
++        let row = h.state().chrome.peek.rect.unwrap();
++        glide(&mut h, row.center());
++        crate::test_harness::frames(&mut h, 60);
++        assert!(open(&h), "they stay while the pointer is on them");
++        glide(&mut h, pos2(700.0, 700.0));
++        crate::test_harness::frames(&mut h, 60);
++        assert!(!open(&h), "and go when it leaves");
++
++        // The delay is the user's.
++        h.state_mut().ui.ribbon_hover_delay = 1500;
++        glide(&mut h, home);
++        crate::test_harness::frames(&mut h, 60);
++        assert!(!open(&h));
++        crate::test_harness::frames(&mut h, 60);
++        assert!(open(&h));
++        // A click on the tab keeps them, with the pointer away.
++        click(&mut h, home);
++        glide(&mut h, pos2(700.0, 700.0));
++        crate::test_harness::frames(&mut h, 60);
++        assert!(open(&h), "a click keeps them down");
++        click(&mut h, home);
++        crate::test_harness::frames(&mut h, 200);
++        assert!(!open(&h), "a second click puts them away, and the pointer still there doesn't bring them back");
++    }
++
+     #[test]
+     fn a_double_click_pins_the_ribbon_open() {
+         let mut h = rig();
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index 1ab56a4..30beff1 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -112,9 +112,10 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                         .radio_mark(!all)
+                         .show(ui);
+                 });
+-                Button::command(CommandRef::new("review.changes"))
++                ToggleButton::command(CommandRef::new("review.changes"))
+                     .label(tl!("Reviewing Pane").to_string())
+                     .icon(IconId::new("reviewingPane"))
++                    .selected(app.chrome.reviewing.open)
+                     .show(ui);
+             });
+         },
+diff --git a/crates/ui-egui/src/ribbon/rich.rs b/crates/ui-egui/src/ribbon/rich.rs
+index cb83184..66579e4 100644
+--- a/crates/ui-egui/src/ribbon/rich.rs
++++ b/crates/ui-egui/src/ribbon/rich.rs
+@@ -237,6 +237,7 @@ fn menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, id: &str) {
+                 ("lowercase", "lower"),
+                 ("UPPERCASE", "upper"),
+                 ("Capitalize Each Word", "title"),
++                ("Proper Title Case", "proper"),
+                 ("tOGGLE cASE", "toggle"),
+             ] {
+                 row(ui, label, id, json!({"mode": mode}));
+diff --git a/crates/ui-egui/src/ribbon/tests.rs b/crates/ui-egui/src/ribbon/tests.rs
+index bf78be0..666520b 100644
+--- a/crates/ui-egui/src/ribbon/tests.rs
++++ b/crates/ui-egui/src/ribbon/tests.rs
+@@ -2990,3 +2990,34 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
+     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
+ }
++
++/// The Quick Access Toolbar's Format Painter stays on after a double-click, and a click arms it for one use.
++#[test]
++fn a_double_click_on_the_toolbars_format_painter_makes_it_sticky() {
++    use crate::test_harness::frames;
++
++    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Source once skip")), crate::Services::default());
++    app.run("select.text", json!({"text": "Source"})).unwrap();
++    app.run("tools.customizeRibbon", json!({"qatAdd": "edit.formatPainter"})).unwrap();
++    app.ui.language = "en".into();
++    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
++    let mut h = crate::test_harness::builder().with_size(vec2(1600.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
++        |ui, app: &mut WordApp| {
++            let ctx = ui.ctx().clone();
++            app.logic(&ctx);
++            app.ui(ui);
++        },
++        app,
++    );
++    frames(&mut h, 6);
++    let button = h.get_by_label("Format Painter").rect().center();
++    pointer_click(&mut h, button);
++    assert!(matches!(h.state().session.painter, Some((_, _, false))), "one click arms one use");
++    frames(&mut h, 40);
++    pointer_click(&mut h, button);
++    assert!(h.state().session.painter.is_none(), "and the next takes it back");
++    frames(&mut h, 40);
++    pointer_click(&mut h, button);
++    pointer_click(&mut h, button);
++    assert!(matches!(h.state().session.painter, Some((_, _, true))), "a double-click keeps it on");
++}
+diff --git a/crates/ui-egui/src/test_harness.rs b/crates/ui-egui/src/test_harness.rs
+index 004921a..5dba6e1 100644
+--- a/crates/ui-egui/src/test_harness.rs
++++ b/crates/ui-egui/src/test_harness.rs
+@@ -39,6 +39,7 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
+     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
+         // A frame may draw a file name or language name in CJK on its first pass; a CI runner has no CJK font.
+         cjk_stand_in(ctx);
++        crate::touch_scroll::install(ctx);
+         craft::ui::shell::embed::install(ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
+     })
+ }
+diff --git a/crates/ui-egui/src/touch_scroll.rs b/crates/ui-egui/src/touch_scroll.rs
+new file mode 100644
+index 0000000..37c022b
+--- /dev/null
++++ b/crates/ui-egui/src/touch_scroll.rs
+@@ -0,0 +1,404 @@
++//! Scrolling with one finger on a touch screen. The window system hands a finger over as a mouse with its button held,
++//! which would select text or drag what is under it. Over the parts of a window that scroll ([`area`]) a finger that
++//! moves turns the wheel instead, and the view glides on when it lifts. A finger that lifts where it landed is a click,
++//! and one that rests first is the mouse it was (to select text, or to drag something). Two fingers are left to the
++//! view's own pinch and pan.
++
++use std::collections::{HashMap, VecDeque};
++
++use egui::{
++    Context, Event, Id, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, TouchId, TouchPhase, Ui, Vec2, ViewportId,
++};
++
++/// How far a finger moves before it scrolls, in points.
++const SLOP: f32 = 8.0;
++/// How long a finger rests, in seconds, before it is a mouse.
++const REST: f64 = 0.45;
++/// The glide loses speed by a factor of e in this many seconds, ends below `STILL` and starts at most at `FASTEST`
++/// (points a second).
++const GLIDE: f32 = 0.35;
++const STILL: f32 = 25.0;
++const FASTEST: f32 = 8000.0;
++/// The last part of the movement that sets the glide's speed, in seconds.
++const RECENT: f64 = 0.1;
++
++#[derive(Clone, Default)]
++struct Areas {
++    /// Each part that scrolls: the pass it was shown in, its rect and the windows and menus over it.
++    shown: HashMap<ViewportId, Vec<(u64, Rect, Vec<Rect>)>>,
++    /// Points the wheel moves a view for each point it is given.
++    speed: f32,
++    glides: bool,
++}
++
++fn key() -> Id {
++    Id::unique("wordcraft.touch_areas")
++}
++
++/// Before [`area`], every frame: the speed setting the wheel is multiplied by, which a finger must not be, and whether
++/// a view glides on.
++pub(crate) fn settings(ctx: &Context, speed: f32, glides: bool) {
++    ctx.data_mut(|data| {
++        let areas = data.get_temp_mut_or_default::<Areas>(key());
++        (areas.speed, areas.glides) = (speed, glides);
++    });
++}
++
++/// One finger scrolls what is shown at `rect`.
++pub(crate) fn area(ui: &Ui, rect: Rect) {
++    let ctx = ui.ctx();
++    let (viewport, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
++    let layer = ui.layer_id();
++    let over = ctx.memory(|memory| {
++        let areas = memory.areas();
++        areas.visible_layer_ids().into_iter().filter(|l| *l != layer && l.order > layer.order).filter_map(|l| memory.area_rect(l.id)).collect()
++    });
++    ctx.data_mut(|data| {
++        let shown = data.get_temp_mut_or_default::<Areas>(key()).shown.entry(viewport).or_default();
++        shown.retain(|(at, ..)| *at == pass);
++        shown.push((pass, rect.intersect(ui.clip_rect()), over));
++    });
++}
++
++fn scrolls(ctx: &Context, viewport: ViewportId, at: Pos2) -> bool {
++    let last = ctx.cumulative_pass_nr_for(viewport);
++    ctx.data_mut(|data| {
++        data.get_temp::<Areas>(key()).and_then(|areas| areas.shown.get(&viewport).cloned()).is_some_and(|shown| {
++            // A part the window no longer shows is no longer scrolled.
++            shown.iter().any(|(pass, rect, over)| pass + 2 >= last && rect.contains(at) && !over.iter().any(|r| r.contains(at)))
++        })
++    })
++}
++
++/// What a window's fingers are doing.
++#[derive(Default)]
++enum Doing {
++    /// Nothing, or what the window system says they do.
++    #[default]
++    Mouse,
++    /// A finger landed and hasn't moved. One that stopped a glide (`stopped`) clicks nothing when it lifts.
++    Waiting {
++        id: TouchId,
++        start: Pos2,
++        since: f64,
++        stopped: bool,
++    },
++    Scrolling {
++        id: TouchId,
++        last: Pos2,
++        across: bool,
++        along: bool,
++        recent: VecDeque<(f64, Vec2)>,
++    },
++    /// Two fingers, until both are up.
++    Pinch,
++    /// Lifted, the view gliding on.
++    Gliding {
++        speed: Vec2,
++        at: f64,
++    },
++}
++
++#[derive(Default)]
++struct Hand {
++    down: Vec<TouchId>,
++    doing: Doing,
++}
++
++#[derive(Default)]
++struct TouchScroll {
++    hands: HashMap<ViewportId, Hand>,
++}
++
++/// Turns fingers into the wheel in every window of `ctx`. Before the interface's runtime is installed, which reads what
++/// this leaves.
++pub fn install(ctx: &Context) {
++    ctx.add_plugin(TouchScroll::default());
++}
++
++fn button(pos: Pos2, pressed: bool) -> Event {
++    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
++}
++
++impl Hand {
++    /// Reads the frame's events and returns what the window gets, and in how many seconds it must be drawn again.
++    fn read(&mut self, events: Vec<Event>, now: f64, speed: f32, glides: bool, scrolls: impl Fn(Pos2) -> bool) -> (Vec<Event>, Option<f64>) {
++        let mut out = Vec::with_capacity(events.len());
++        let wheel = |delta: Vec2| Event::MouseWheel {
++            unit: MouseWheelUnit::Point,
++            delta: delta / speed.max(0.01),
++            phase: TouchPhase::Move,
++            source: MouseWheelSource::Unknown,
++            modifiers: Modifiers::NONE,
++        };
++        for event in events {
++            if let Event::Touch { id, phase, pos, .. } = &event {
++                let (id, phase, pos) = (*id, *phase, *pos);
++                out.push(event);
++                match phase {
++                    TouchPhase::Start => {
++                        let alone = self.down.is_empty();
++                        self.down.push(id);
++                        match self.doing {
++                            Doing::Waiting { .. } | Doing::Scrolling { .. } => self.doing = Doing::Pinch,
++                            _ if alone && scrolls(pos) => {
++                                out.push(Event::PointerMoved(pos));
++                                self.doing = Doing::Waiting { id, start: pos, since: now, stopped: matches!(self.doing, Doing::Gliding { .. }) };
++                            }
++                            Doing::Gliding { .. } => self.doing = Doing::Mouse,
++                            _ => {}
++                        }
++                    }
++                    TouchPhase::Move => {
++                        if let Doing::Waiting { id: held, start, since, .. } = self.doing
++                            && held == id
++                            && start.distance(pos) > SLOP
++                        {
++                            if now - since < REST {
++                                // A finger that goes one way scrolls that way alone.
++                                let way = (pos - start).abs();
++                                self.doing = Doing::Scrolling {
++                                    id,
++                                    last: start,
++                                    across: way.x * 2.0 > way.y,
++                                    along: way.y * 2.0 > way.x,
++                                    recent: VecDeque::new(),
++                                };
++                            } else {
++                                out.extend([button(start, true), Event::PointerMoved(pos)]);
++                                self.doing = Doing::Mouse;
++                            }
++                        }
++                        if let Doing::Scrolling { id: held, last, across, along, recent, .. } = &mut self.doing
++                            && *held == id
++                        {
++                            let mut delta = pos - *last;
++                            delta.x *= f32::from(u8::from(*across));
++                            delta.y *= f32::from(u8::from(*along));
++                            *last = pos;
++                            recent.push_back((now, delta));
++                            out.push(wheel(delta));
++                        }
++                    }
++                    TouchPhase::End | TouchPhase::Cancel => {
++                        self.down.retain(|d| *d != id);
++                        let lifted = phase == TouchPhase::End;
++                        match std::mem::take(&mut self.doing) {
++                            Doing::Waiting { id: held, start, stopped, .. } if held == id => {
++                                if lifted && !stopped {
++                                    out.extend([button(start, true), button(start, false)]);
++                                }
++                                out.push(Event::PointerGone);
++                            }
++                            Doing::Scrolling { id: held, mut recent, .. } if held == id => {
++                                recent.retain(|(at, _)| now - at <= RECENT);
++                                let moved = recent.iter().fold(Vec2::ZERO, |sum, (_, d)| sum + *d);
++                                let took = recent.front().map_or(RECENT, |(at, _)| now - at).max(0.03) as f32;
++                                let speed = (moved / took).clamp(Vec2::splat(-FASTEST), Vec2::splat(FASTEST));
++                                if lifted && glides && speed.length() > STILL * 2.0 {
++                                    self.doing = Doing::Gliding { speed, at: now };
++                                } else {
++                                    out.push(Event::PointerGone);
++                                }
++                            }
++                            Doing::Pinch if self.down.is_empty() => out.push(Event::PointerGone),
++                            other => self.doing = other,
++                        }
++                    }
++                }
++                continue;
++            }
++            let pointer = matches!(event, Event::PointerMoved(_) | Event::PointerGone | Event::PointerButton { button: PointerButton::Primary, .. });
++            match self.doing {
++                // The finger's own mouse.
++                Doing::Waiting { .. } | Doing::Scrolling { .. } | Doing::Pinch if pointer => {}
++                // The lifted finger's; a mouse or a key takes over.
++                Doing::Gliding { .. } => match event {
++                    Event::PointerGone | Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => {}
++                    event => {
++                        self.doing = Doing::Mouse;
++                        out.push(event);
++                    }
++                },
++                _ => out.push(event),
++            }
++        }
++        let mut again = None;
++        match &mut self.doing {
++            Doing::Waiting { start, since, .. } => {
++                let left = REST - (now - *since);
++                if left <= 0.0 {
++                    out.push(button(*start, true));
++                    self.doing = Doing::Mouse;
++                } else {
++                    again = Some(left);
++                }
++            }
++            Doing::Gliding { speed, at } => {
++                let dt = (now - *at).clamp(0.0, 0.1) as f32;
++                *at = now;
++                if dt > 0.0 {
++                    out.push(wheel(*speed * dt));
++                    *speed *= (-dt / GLIDE).exp();
++                }
++                if speed.length() < STILL {
++                    out.push(Event::PointerGone);
++                    self.doing = Doing::Mouse;
++                } else {
++                    again = Some(0.0);
++                }
++            }
++            _ => {}
++        }
++        (out, again)
++    }
++}
++
++impl egui::Plugin for TouchScroll {
++    fn debug_name(&self) -> &'static str {
++        "wordcraft.touch_scroll"
++    }
++
++    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
++        let viewport = input.viewport_id;
++        let hand = self.hands.entry(viewport).or_default();
++        // Nothing to do for a mouse.
++        if matches!(hand.doing, Doing::Mouse) && !input.events.iter().any(|e| matches!(e, Event::Touch { .. })) {
++            return;
++        }
++        let now = input.time.unwrap_or_else(|| ctx.input_for(viewport, |i| i.time + f64::from(i.predicted_dt)));
++        let (speed, glides) = ctx.data(|data| data.get_temp::<Areas>(key()).map_or((1.0, true), |areas| (areas.speed, areas.glides)));
++        let (events, again) = hand.read(std::mem::take(&mut input.events), now, speed, glides, |at| scrolls(ctx, viewport, at));
++        input.events = events;
++        if let Some(seconds) = again {
++            ctx.request_repaint_after_for(std::time::Duration::from_secs_f64(seconds), viewport);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use egui::{Event, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
++    use serde_json::json;
++
++    use crate::WordApp;
++
++    type Rig = egui_kittest::Harness<'static, WordApp>;
++
++    fn rig() -> Rig {
++        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
++        for n in 1..200 {
++            session.run("text.insert", &json!({ "text": format!("Line number {n} of the document") })).unwrap();
++            session.run("text.newParagraph", &json!({})).unwrap();
++        }
++        session.run("edit.goto", &json!({"page": 1})).unwrap();
++        let app = WordApp::new(session, crate::Services::default());
++        let mut h = crate::test_harness::builder().with_size(vec2(1300.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
++            |ui: &mut egui::Ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            app,
++        );
++        crate::test_harness::frames(&mut h, 20);
++        h
++    }
++
++    /// Finger `id`, as the window system hands it over: the first is a mouse too.
++    fn finger(h: &mut Rig, id: u64, phase: TouchPhase, pos: Pos2) {
++        h.event(Event::Touch { device_id: TouchDeviceId(0), id: TouchId(id), phase, pos, force: None });
++        if id == 1 {
++            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
++            match phase {
++                TouchPhase::Start => {
++                    h.event(Event::PointerMoved(pos));
++                    h.event(button(true));
++                }
++                TouchPhase::Move => h.event(Event::PointerMoved(pos)),
++                TouchPhase::End => {
++                    h.event(button(false));
++                    h.event(Event::PointerGone);
++                }
++                TouchPhase::Cancel => h.event(Event::PointerGone),
++            }
++        }
++        crate::test_harness::frames(h, 1);
++    }
++
++    fn top(h: &Rig) -> f64 {
++        h.state().canvas.view.offset.1
++    }
++
++    #[test]
++    fn a_finger_scrolls_the_page_as_far_as_it_moves_and_the_page_glides_on() {
++        let mut h = rig();
++        let (start, caret) = (top(&h), h.state().session.sel.clone());
++        finger(&mut h, 1, TouchPhase::Start, pos2(600.0, 700.0));
++        for step in 1..=20 {
++            finger(&mut h, 1, TouchPhase::Move, pos2(602.0, 700.0 - 15.0 * step as f32));
++        }
++        let moved = top(&h) - start;
++        assert!((moved - 300.0).abs() < 3.0, "the page follows the finger: {moved}");
++        assert_eq!(h.state().session.sel, caret, "nothing is selected and the caret stays");
++        finger(&mut h, 1, TouchPhase::End, pos2(602.0, 400.0));
++        crate::test_harness::frames(&mut h, 120);
++        let glided = top(&h) - start;
++        assert!(glided > moved + 100.0, "it glides on: {glided}");
++        crate::test_harness::frames(&mut h, 30);
++        assert!((top(&h) - start - glided).abs() < 1.0, "and comes to rest");
++        assert_eq!(h.state().session.sel, caret);
++
++        // A finger on the gliding page stops it, and places no caret.
++        finger(&mut h, 1, TouchPhase::Start, pos2(600.0, 300.0));
++        for step in 1..=8 {
++            finger(&mut h, 1, TouchPhase::Move, pos2(600.0, 300.0 + 20.0 * step as f32));
++        }
++        finger(&mut h, 1, TouchPhase::End, pos2(600.0, 460.0));
++        crate::test_harness::frames(&mut h, 3);
++        finger(&mut h, 1, TouchPhase::Start, pos2(600.0, 500.0));
++        let held = top(&h);
++        finger(&mut h, 1, TouchPhase::End, pos2(600.0, 500.0));
++        crate::test_harness::frames(&mut h, 30);
++        assert!((top(&h) - held).abs() < 1.0 && h.state().session.sel == caret);
++    }
++
++    #[test]
++    fn a_tap_places_the_caret_and_a_rested_finger_selects() {
++        let mut h = rig();
++        let (start, caret) = (top(&h), h.state().session.sel.focus.clone());
++        let at = pos2(500.0, 600.0);
++        finger(&mut h, 1, TouchPhase::Start, at);
++        crate::test_harness::frames(&mut h, 4);
++        finger(&mut h, 1, TouchPhase::End, at);
++        crate::test_harness::frames(&mut h, 40);
++        assert_ne!(h.state().session.sel.focus, caret, "a tap is a click");
++        assert!(h.state().session.sel.is_collapsed());
++
++        finger(&mut h, 1, TouchPhase::Start, at);
++        crate::test_harness::frames(&mut h, 40);
++        for step in 1..=5 {
++            finger(&mut h, 1, TouchPhase::Move, pos2(500.0 + 10.0 * step as f32, 600.0));
++        }
++        finger(&mut h, 1, TouchPhase::End, pos2(550.0, 600.0));
++        crate::test_harness::frames(&mut h, 4);
++        assert!(!h.state().session.sel.is_collapsed(), "a finger that rests first selects");
++        assert_eq!(top(&h), start, "and doesn't scroll");
++    }
++
++    #[test]
++    fn a_finger_draws_with_a_pen_and_presses_the_ribbon_at_once() {
++        let mut h = rig();
++        h.state_mut().session.view.draw.mode = wordcraft_engine::cmd::draw::DrawMode::Pen(Default::default());
++        crate::test_harness::frames(&mut h, 3);
++        let start = top(&h);
++        finger(&mut h, 1, TouchPhase::Start, pos2(600.0, 700.0));
++        for step in 1..=10 {
++            finger(&mut h, 1, TouchPhase::Move, pos2(600.0, 700.0 - 15.0 * step as f32));
++        }
++        assert!(h.state().canvas.ink.is_some(), "the pen draws");
++        finger(&mut h, 1, TouchPhase::End, pos2(600.0, 550.0));
++        crate::test_harness::frames(&mut h, 20);
++        assert_eq!(top(&h), start);
++    }
++}
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 869dbdc..8bef23f 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -157,6 +157,8 @@ impl WordApp {
+             command_catalog: _,
+             command_catalog_mac: _,
+             command_catalog_lang: _,
++            command_catalog_symbols: _,
++            symbol_key_target: _,
+             key_overrides: _,
+             command_states: _,
+             command_states_cache: _,
+@@ -281,6 +283,8 @@ impl WordApp {
+             ruler: _,
+             show_discord: _,
+             show_share: _,
++            ribbon_hover: _,
++            ribbon_hover_delay: _,
+             author: _,
+             language: _,
+             editing: _,
+diff --git a/crates/ui-egui/src/windows.rs b/crates/ui-egui/src/windows.rs
+index 7a33cb7..21db6bf 100644
+--- a/crates/ui-egui/src/windows.rs
++++ b/crates/ui-egui/src/windows.rs
+@@ -99,6 +99,9 @@ impl Window {
+     }
+ }
+ 
++/// The key the main window's place is saved under.
++pub const MAIN_WINDOW: &str = "wordcraft.main_window";
++
+ /// The app's windows. See the module documentation.
+ pub struct Windows {
+     /// Separate native windows (desktop). Off, one window shows every document in turn (web).
+@@ -119,6 +122,8 @@ pub struct Windows {
+     /// root entry must not jump to the saved place.
+     // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
+     main_window: Option<WindowId>,
++    /// How far the main window, closed maximized the last time, is with filling its screen.
++    refit: crate::app::refit::Refit,
+     /// Documents whose window could not open: they get no new window, or every frame would retry.
+     failed_open: Vec<u64>,
+ }
+@@ -136,6 +141,7 @@ impl Windows {
+             arranged: arrange::State::default(),
+             root_focused: false,
+             main_window: None,
++            refit: crate::app::refit::Refit::default(),
+             failed_open: Vec::new(),
+         }
+     }
+@@ -567,6 +573,11 @@ impl WordApp {
+         }
+     }
+ 
++    /// The main window was maximized when it was last closed.
++    pub fn opens_maximized(&mut self, on: bool) {
++        self.windows.refit.wanted = on;
++    }
++
+     /// The drawn window's title: its document's name as View › Window › Switch Windows gives it.
+     pub(crate) fn window_title(&self) -> String {
+         if !self.has_document() {
+@@ -652,7 +663,7 @@ impl WordApp {
+             let main = windowless && self.windows.main_window == Some(id);
+             if main {
+                 // Every frame, so the place is saved as the user moves or sizes the window.
+-                window = window.remember(SaveKey::new("wordcraft.main_window"));
++                window = window.remember(SaveKey::new(MAIN_WINDOW));
+             }
+             let mut maximize = false;
+             if place && let Some((rect, maximized)) = self.cascade_from(ui, id, step) {
+@@ -670,6 +681,9 @@ impl WordApp {
+                     self.draw_window(ui, cx, id)
+                 })
+                 .output;
++            if main && let Some(viewport) = self.windows.viewport_of(&ctx, id) {
++                crate::app::refit::run(&mut self.windows.refit, &ctx, viewport);
++            }
+             // The new viewport now has its own identity. Maximize it once, after its normal
+             // placement is established, so restoring it still uses that placement.
+             if maximize && let Some(viewport) = self.windows.viewport_of(&ctx, id) {

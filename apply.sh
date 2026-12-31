@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 base=v0.22.0   # the release the changes were written against; Git merges from it
-order=(title-bar ribbon ruler toolbar-icons move-headings search-options menus-split-and-tabs)
+order=(title-bar ribbon ruler toolbar-icons move-headings search-options menus-split-and-tabs touch-review-and-more)
 cd "$1"
 
 # Whether this WordCraft already has the change itself.

@@ -10,12 +10,19 @@ An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for W
 - **Search options.** An arrow beside the Navigation pane's search box opens Search Options, Advanced Search, Replace and Go To.
 - **It fills the screen.** Closed maximized, it opens maximized without a strip left over.
 - **Menus on the Quick Access Toolbar.** Breaks, Table, Bullets, Multilevel List and other drop-downs open the same menu there as on the ribbon.
-- **Up and down arrows** on the ribbon's measurement boxes.
+- **Up and down arrows** on the measurement boxes of the ribbon and the dialogs.
 - **Find by Formatting.** Style, font, size, bold, italic, underline and alignment, from Advanced Find or the search arrow.
 - **Split** shows the document in two views, each with its own scrolling.
 - **Right-click on the ribbon** for Show Tabs, Always Show Ribbon and the two Customize dialogs.
 - **The Share button** can be turned off in Options.
 - **Custom tabs** can hold whole built-in groups and the ribbon's own drop-downs, and the patcher can hand WordCraft a ribbon layout.
+- **The ribbon on hover.** An option in File › Options › General: while the ribbon is collapsed, resting the pointer on a tab shows it, after a delay you set.
+- **A Reviewing Pane** that lists every tracked change and comment, additions too, with Accept and Reject.
+- **Drag and drop.** Selected text can be dragged to a new place. With Ctrl held, it is copied.
+- **Touch.** One finger scrolls the page, the panes and the File pages. A tap places the cursor, and a finger held still for a moment selects text.
+- **Proper Title Case** under Change Case leaves short words such as "of" and "the" in lower case inside a title.
+- **Shortcut keys for symbols**, from the Symbol dialog.
+- **Format Painter** on the Quick Access Toolbar stays on after a double-click.
 
 WordCraft is made by the ArtCraft team, who neither make nor support this build. It is not signed.
 
@@ -33,8 +40,10 @@ If the changes no longer fit a new version, nothing is published, an issue here 
 - `patches/toolbar-icons.patch`: the toolbar icons, starting from batistalucasv's [pull request 11949](https://github.com/storytold/wordcraft/pull/11949)
 - `patches/move-headings.patch`: moving headings, by Thân Minh Nghĩa ([pull request 6404](https://github.com/storytold/wordcraft/pull/6404))
 - `patches/search-options.patch`: the search arrow
-- `patches/menus-split-and-tabs.patch`: the changes from "It fills the screen" on
+- `patches/menus-split-and-tabs.patch`: the changes from "It fills the screen" to "Custom tabs"
+- `patches/touch-review-and-more.patch`: the changes from "The ribbon on hover" on, and the arrows in dialogs
 - `apply.sh`: adds them to the WordCraft source
+- `dialog-arrows.sh`: puts the arrows on the dialogs that come with WordCraft's text library, before the build
 - `.github/workflows/build.yml`: the automatic build
 - `patcher/`: the source of WordCraft Patcher
 
