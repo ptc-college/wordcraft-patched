@@ -1,6 +1,6 @@
 # WordCraft, patched
 
-An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM and x64, entirely vibe-coded, with these changes:
+An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for Windows on ARM and x64, with these changes:
 
 - **One title bar.** WordCraft's own bar is the title bar, with the window buttons at its right, in place of a second bar under the Windows one.
 - **A ribbon that opens from its tabs.** While the ribbon is collapsed (Ctrl+F1), a click on a tab opens it over the page. A click anywhere else, Escape, typing, or the same tab again closes it. A double click on a tab keeps it open.
@@ -41,4 +41,4 @@ If the changes no longer fit a new version, nothing is published, an issue here 
 The patches are under WordCraft's own licence (MIT or Apache 2.0).
 
 ## Warning
-Use the app or the source code as is. Not all functions work, and I can't warrant that it's not going to destroy your files. This is not going to replace a well-developed word processer.
+Use the app or the source code as is. Not all functions work, and there is no warrant that it's not going to destroy your files. This is not going to replace a well-developed word processer.
