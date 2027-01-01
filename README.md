@@ -20,7 +20,10 @@ An unofficial build of [WordCraft](https://github.com/storytold/wordcraft) for W
 - **A Reviewing Pane** that lists every tracked change and comment, additions too, with Accept and Reject.
 - **Drag and drop.** Selected text can be dragged to a new place. With Ctrl held, it is copied.
 - **Touch.** One finger scrolls the page, the panes and the File pages. A tap places the cursor, and a finger held still for a moment selects text.
-- **Proper Title Case** under Change Case leaves short words such as "of" and "the" in lower case inside a title.
+- **Proper Title Case** under Change Case leaves short words such as "of" and "the" in lower case inside a title. **Always Capitalise the Last Word** in the same menu is off unless you turn it on.
+- **PDF options.** Exporting a PDF asks first for the picture resolution and compression, bookmarks, page range, password, links, tags and fast web view, with ready-made settings, and remembers them (not the password).
+- **Right-click a heading** in the Navigation pane to promote, demote, select or delete its whole section, save it as a document of its own, or export it as a PDF.
+- **Side panels share a side as tabs**, such as Comments and the Reviewing Pane. An option puts them side by side.
 - **Shortcut keys for symbols**, from the Symbol dialog.
 - **Format Painter** on the Quick Access Toolbar stays on after a double-click.
 
@@ -42,6 +45,7 @@ If the changes no longer fit a new version, nothing is published, an issue here 
 - `patches/search-options.patch`: the search arrow
 - `patches/menus-split-and-tabs.patch`: the changes from "It fills the screen" to "Custom tabs"
 - `patches/touch-review-and-more.patch`: the changes from "The ribbon on hover" on, and the arrows in dialogs
+- `patches/pdf-sections-and-side-tabs.patch`: PDF options, the heading menu, side panels as tabs, and the last word in Proper Title Case
 - `apply.sh`: adds them to the WordCraft source
 - `dialog-arrows.sh`: puts the arrows on the dialogs that come with WordCraft's text library, before the build
 - `.github/workflows/build.yml`: the automatic build

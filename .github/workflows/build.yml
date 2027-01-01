@@ -95,7 +95,7 @@ jobs:
         working-directory: wordcraft
         run: |
           set -o pipefail
-          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: dialogs::find split:: refit:: ruler_visibility touch_scroll:: text_drag:: dialogs_insert:: 2>&1 | tee /tmp/test.log
+          cargo test --locked -p wordcraft-ui-egui --lib -- ribbon:: chrome:: keytips:: panes:: icons:: dialogs::find split:: refit:: ruler_visibility touch_scroll:: text_drag:: dialogs_insert:: pdf_ panes_share 2>&1 | tee /tmp/test.log
           grep -q 'ribbon::peek::tests::.* ok' /tmp/test.log
           grep -q 'dragging_a_heading_with_the_pointer.* ok' /tmp/test.log
           grep -q 'navigation_search_arrow.* ok' /tmp/test.log
@@ -104,8 +104,12 @@ jobs:
           grep -q 'ribbon::change::tests::.* ok' /tmp/test.log
           grep -q 'touch_scroll::tests::.* ok' /tmp/test.log
           grep -q 'canvas::text_drag::tests::.* ok' /tmp/test.log
+          grep -q 'panes_on_one_side_are_tabs.* ok' /tmp/test.log
+          grep -q 'right_clicking_a_heading.* ok' /tmp/test.log
+          grep -q 'pdf_options_export.* ok' /tmp/test.log
           grep -q 'panes::reviewing::tests::.* ok' /tmp/test.log
-          cargo test --locked -p wordcraft-engine --lib -- outline_move find_format drag_text convert keymap
+          cargo test --locked -p wordcraft-engine --lib -- outline_move find_format drag_text convert keymap heading_sections case_conversions
+          cargo test --locked -p wordcraft-pdf --lib -- finish pictures
 
   build:
     name: Build the ${{ matrix.arch }} installer

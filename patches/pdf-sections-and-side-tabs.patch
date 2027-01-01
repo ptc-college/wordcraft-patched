@@ -1,0 +1,2682 @@
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 42064d2..0e58212 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -111,11 +111,11 @@ pub fn specs() -> Vec<CommandSpec> {
+                 return Ok(json!({"exported": false}));
+             };
+             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+-            let opts = export_options(s, v);
++            let opts = pdf_export_options(s, v)?;
+             crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
+             Ok(json!({"path": path, "markup": opts.markup}))
+         })
+-        .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
++        .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "password"?: string (needed to open the PDF), "options"?: {"pages"?: "1-3,5", "reduce"?: bool (pictures shown at more than `above` pixels an inch to `ppi`), "ppi"?: n, "above"?: n, "compression"?: "keep" | "auto" | "jpeg" | "zip", "quality"?: "minimum" | "low" | "medium" | "high" | "maximum" (JPEG), "bookmarks"?: bool, "bookmarkLevels"?: 1-9, "showBookmarks"?: bool, "links"?: bool, "tagged"?: bool, "properties"?: bool, "fastWebView"?: bool, "compact"?: bool}}"#)
+         .pure(),
+         CommandSpec::new("file.exportPng", "Export Page as PNG", "File › Export", export_png)
+             .params(r#"{"path": string, "page"?: n (1-based), "scale"?: px per pt, "markup"?: bool (the page with its comments in balloons beside it; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character on the page can't be drawn or a picture is missing; see file.strictReport)}"#)
+@@ -647,6 +647,8 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
+         numeral: s.view.numeral.resolve(crate::session::system_locale()),
+         revisions: s.prefs.markup.clone(),
+         strict: p::bool(v, "strict").unwrap_or(false),
++        pdf: Default::default(),
++        pdf_password: None,
+     }
+ }
+ 
+@@ -658,6 +660,16 @@ fn check_strict_output(strict: bool, path: &str) -> Result<(), CmdError> {
+     Ok(())
+ }
+ 
++/// [`export_options`] with the PDF's own `options` and `password`, as `file.exportPdf` takes them.
++pub(crate) fn pdf_export_options(s: &Session, v: &Value) -> Result<crate::io::ExportOptions, CmdError> {
++    let mut opts = export_options(s, v);
++    if let Some(choices) = v.get("options").filter(|o| !o.is_null()) {
++        opts.pdf = serde_json::from_value(choices.clone()).map_err(|e| CmdError::Params(format!("options: {e}")))?;
++    }
++    opts.pdf_password = p::str(v, "password").filter(|pw| !pw.is_empty()).map(crate::io::Password::new);
++    Ok(opts)
++}
++
+ /// A save (not a copy) to the file `name` while the document has a password (#7593): only the
+ /// formats [`crate::io::can_encrypt`] names keep it, so any other is refused, writing nothing, as a
+ /// `password` given to that save is, instead of putting the document on disk in the clear.
+diff --git a/crates/engine/src/cmd/format.rs b/crates/engine/src/cmd/format.rs
+index 6af8ce5..c66a367 100644
+--- a/crates/engine/src/cmd/format.rs
++++ b/crates/engine/src/cmd/format.rs
+@@ -168,7 +168,14 @@ pub fn specs() -> Vec<CommandSpec> {
+         .params(r#"{"color": "RRGGBB" | null}"#),
+         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
+             .key("Shift+F3")
+-            .params(r#"{"mode"?: "sentence|lower|upper|title|proper|toggle"}"#),
++            .params(r#"{"mode"?: "sentence|lower|upper|title|proper|toggle", "lastWord"?: bool (proper: always capitalise the last word; default format.titleLastWord)}"#),
++        // A setting of the user's, not of the document: no undo step.
++        CommandSpec::new("format.titleLastWord", "Always Capitalize the Last Word", "Home › Font › Change Case", |s, v| {
++            s.prefs.title_last_word = p::bool(v, "value").unwrap_or(!s.prefs.title_last_word);
++            Ok(json!({"value": s.prefs.title_last_word}))
++        })
++        .params(r#"{"value"?: bool (omit to toggle)} — whether Proper Title Case capitalises the last word of a title whatever it is"#)
++        .pure(),
+         CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", clear),
+         // Word's Ctrl+Space; ⌘Space is Spotlight, so Word for Mac uses ⌃Space.
+         CommandSpec::new("format.resetChar", "Reset Character Formatting", "Home › Font", reset_char).key(super::mac_or("Ctrl+Space", "Mod+Space")),
+@@ -674,6 +681,8 @@ fn change_case(s: &mut Session, v: &Value) -> CmdResult {
+             "title".into()
+         }
+     });
++    let last_word = p::bool(v, "lastWord").unwrap_or(s.prefs.title_last_word);
++    let mode = if mode == "proper" && last_word { PROPER_LAST.to_string() } else { mode };
+     for path in s.doc.paths_between(&a, &b) {
+         // Changed stretches of one run each: (start, end, replacement), in text order.
+         let groups = {
+@@ -882,9 +891,9 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
+             c.to_lowercase().collect()
+         }
+     };
+-    if mode == "proper" {
++    if matches!(mode, "proper" | PROPER_LAST) {
+         let upper = |i: usize, c: char| upper_char(c, turkic.get(i).copied().unwrap_or(false));
+-        return proper_title(&chars, upper, lower);
++        return proper_title(&chars, mode == PROPER_LAST, upper, lower);
+     }
+     // Title case capitalises the first word of any selection; sentence case only at a paragraph start.
+     let mut up = mode == "title" || para_start;
+@@ -910,6 +919,9 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
+     out
+ }
+ 
++/// The mode of Proper Title Case with the last word always capitalised.
++const PROPER_LAST: &str = "proper-last";
++
+ /// The words Proper Title Case keeps small inside a title: articles, coordinating conjunctions and prepositions
+ /// (whatever their length, as the Chicago and SBL styles have them).
+ const SMALL_WORDS: [&str; 51] = [
+@@ -966,10 +978,10 @@ const SMALL_WORDS: [&str; 51] = [
+     "without",
+ ];
+ 
+-/// Proper Title Case: every word capitalised but the [`SMALL_WORDS`], which are small unless they open or close the
+-/// title or follow a colon, a dash or the end of a sentence. In mixed text a word with a capital past its first letter
++/// Proper Title Case: every word capitalised but the [`SMALL_WORDS`], which are small unless they open the
++/// title, follow a colon, a dash or the end of a sentence or, with `last_word`, close it. In mixed text a word with a capital past its first letter
+ /// keeps its own capitals (NASA, McDonald); text all in capitals has none worth keeping.
+-fn proper_title(chars: &[char], upper: impl Fn(usize, char) -> String, lower: impl Fn(usize, char) -> String) -> Vec<String> {
++fn proper_title(chars: &[char], last_word: bool, upper: impl Fn(usize, char) -> String, lower: impl Fn(usize, char) -> String) -> Vec<String> {
+     let in_word = |i: usize| {
+         let apostrophe = |c: char| matches!(c, '\'' | '’');
+         chars.get(i).is_some_and(|&c| {
+@@ -993,7 +1005,7 @@ fn proper_title(chars: &[char], upper: impl Fn(usize, char) -> String, lower: im
+         let plain: String = letters.iter().flat_map(|c| c.to_lowercase()).collect();
+         let before = n.checked_sub(1).map_or(0..0, |p| words[p].end..w.start);
+         let opens = n == 0 || chars[before].iter().any(|c| matches!(c, ':' | '.' | '?' | '!' | '–' | '—' | '\n' | '\u{b}'));
+-        let small = SMALL_WORDS.contains(&plain.as_str()) && !opens && n != last;
++        let small = SMALL_WORDS.contains(&plain.as_str()) && !opens && !(last_word && n == last);
+         if !small && !shouting && letters.iter().skip(1).any(|c| c.is_uppercase()) {
+             continue;
+         }
+@@ -1283,7 +1295,7 @@ fn enclose(s: &mut Session, v: &Value) -> CmdResult {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::convert;
++    use super::{PROPER_LAST, convert};
+ 
+     #[test]
+     fn case_conversions() {
+@@ -1295,13 +1307,15 @@ mod tests {
+         for (typed, proper) in [
+             ("the lord of the rings", "The Lord of the Rings"),
+             ("A HISTORY OF THE CHURCH: AN INTRODUCTION", "A History of the Church: An Introduction"),
+-            ("What Are We Waiting For", "What Are We Waiting For"),
++            ("What Are We Waiting For", "What Are We Waiting for"),
+             ("NASA and the McDonald report", "NASA and the McDonald Report"),
+             ("“in the beginning” – a self-guided study in God's word", "“In the Beginning” – A Self-Guided Study in God's Word"),
+             ("the 21st century", "The 21st Century"),
+         ] {
+             assert_eq!(convert(typed, "proper", false), proper);
+         }
++        assert_eq!(convert("what are we waiting for", PROPER_LAST, false), "What Are We Waiting For");
++        assert_eq!(convert("a history of the church", PROPER_LAST, false), "A History of the Church");
+         assert_eq!(convert("ΣΟΦΟΣ ΟΔΟΣ", "lower", true), "σοφος οδος");
+     }
+ 
+diff --git a/crates/engine/src/cmd/outline.rs b/crates/engine/src/cmd/outline.rs
+index a9ab72d..c6abf02 100644
+--- a/crates/engine/src/cmd/outline.rs
++++ b/crates/engine/src/cmd/outline.rs
+@@ -3,6 +3,10 @@
+ //! Line Only, Show Text Formatting. What's collapsed and shown is view state ([`OutlineState`]),
+ //! never saved in the document; level changes and moves are ordinary undoable edits.
+ 
++mod section;
++#[cfg(test)]
++pub(crate) use section::section_document;
++
+ use std::collections::{BTreeSet, HashMap};
+ use std::hash::{Hash, Hasher};
+ 
+@@ -58,7 +62,7 @@ const BLOCK: &str = r#"{"block"?: body paragraph index (default: the selection)}
+ const MOVE: &str = r#"{"block": body paragraph index of a heading, "before": body paragraph index of another heading | "end"} (the heading moves with everything under it)"#;
+ 
+ pub fn specs() -> Vec<CommandSpec> {
+-    vec![
++    let mut v = vec![
+         CommandSpec::new("outline.promoteToHeading1", "Promote to Heading 1", "Outlining › Outline Tools", |s, _| set_levels(s, Some(1))),
+         CommandSpec::new("outline.promote", "Promote", "Outlining › Outline Tools", |s, _| run_joined(s, "para.promote")),
+         CommandSpec::new("outline.demote", "Demote", "Outlining › Outline Tools", |s, _| run_joined(s, "para.demote")),
+@@ -189,7 +193,9 @@ pub fn specs() -> Vec<CommandSpec> {
+             }))
+         })
+         .pure(),
+-    ]
++    ];
++    v.extend(section::specs());
++    v
+ }
+ 
+ /// The top-level body blocks the selection touches (none outside the body text or in a table).
+diff --git a/crates/engine/src/cmd/outline/section.rs b/crates/engine/src/cmd/outline/section.rs
+new file mode 100644
+index 0000000..4a076fd
+--- /dev/null
++++ b/crates/engine/src/cmd/outline/section.rs
+@@ -0,0 +1,303 @@
++//! What a heading's menu in the Navigation pane does with the heading and everything under it,
++//! down to the next heading of its level or higher: promote, demote, select, delete, and save or
++//! export it as a file of its own. Each names the heading by its body paragraph index, so it works
++//! in every view and wherever the caret is.
++
++use std::collections::{BTreeSet, HashSet};
++use std::ops::Range;
++use std::sync::Arc;
++
++use serde_json::{Value, json};
++use wordcraft_doc::numbering::Counters;
++use wordcraft_doc::{Block, Document, InlineObject, PartKind, Path, Pos, StoryRef, para_block};
++use wordcraft_layout::outline::{self as ol, BODY};
++
++use super::{block_end, heading_param};
++use crate::cmd::sel_result;
++use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
++
++const HEADING: &str = r#"{"block": body paragraph index of a heading} (with everything under it)"#;
++const EXPORT: &str = r#"{"block": body paragraph index of a heading, "path": string (.docx, .odt, .rtf, .pdf or another format Save a Copy writes), "options"?, "password"?, "markup"? (for a .pdf, as file.exportPdf)} (the heading with everything under it, as a file of its own; the open document stays as it is)"#;
++
++pub(super) fn specs() -> Vec<CommandSpec> {
++    const WHERE: &str = "Navigation Pane";
++    vec![
++        CommandSpec::new("outline.promoteSection", "Promote Heading", WHERE, |s, v| shift_levels(s, v, true)).params(HEADING),
++        CommandSpec::new("outline.demoteSection", "Demote Heading", WHERE, |s, v| shift_levels(s, v, false)).params(HEADING),
++        CommandSpec::new("outline.selectSection", "Select Section", WHERE, select).params(HEADING).pure(),
++        CommandSpec::new("outline.deleteSection", "Delete Section", WHERE, delete).params(HEADING),
++        CommandSpec::new("outline.exportSection", "Export Section", WHERE, export).params(EXPORT).pure(),
++    ]
++}
++
++/// The body blocks of the heading parameter `block` names: it and everything under it.
++fn section(s: &Session, v: &Value) -> Result<Range<usize>, CmdError> {
++    let levels = ol::levels(&s.doc);
++    let start = heading_param(&levels, v, "block")?;
++    Ok(start..ol::subtree_end(&levels, start).clamp(start.saturating_add(1), levels.len()))
++}
++
++/// The heading and the headings under it go up or down a level together, so the section keeps its
++/// shape.
++fn shift_levels(s: &mut Session, v: &Value, up: bool) -> CmdResult {
++    let range = section(s, v)?;
++    let levels = ol::levels(&s.doc);
++    let headings: Vec<(usize, u8)> = range.filter_map(|i| levels.get(i).filter(|l| **l < BODY).map(|l| (i, *l))).collect();
++    if up && headings.first().is_some_and(|(_, l)| *l <= 1) {
++        return Err(CmdError::Failed("the heading is already at the top level".into()));
++    }
++    if !up && headings.iter().any(|(_, l)| *l >= 9) {
++        return Err(CmdError::Failed("a heading here is already at the lowest level".into()));
++    }
++    for (i, l) in headings {
++        let to = if up { l.saturating_sub(1) } else { l.saturating_add(1) };
++        crate::cmd::para::set_heading(s, StoryRef::Body, &Path(vec![i as u32]), Some(to))?;
++    }
++    sel_result(s)
++}
++
++/// The section's text as a selection: to the start of what follows it when that is a paragraph,
++/// so its last paragraph mark is in it, else to the end of its text.
++fn selection(doc: &Document, r: &Range<usize>) -> (Pos, Pos) {
++    let next = doc.body.get(r.end).is_some_and(|b| b.as_para().is_some());
++    (Pos::body(r.start, 0), if next { Pos::body(r.end, 0) } else { block_end(doc, r.end.saturating_sub(1)) })
++}
++
++fn select(s: &mut Session, v: &Value) -> CmdResult {
++    let r = section(s, v)?;
++    s.sel = Selection { anchor: s.doc.clamp(&Pos::body(r.start, 0)), focus: block_end(&s.doc, r.end.saturating_sub(1)) };
++    s.goal_x = None;
++    sel_result(s)
++}
++
++/// Delete the heading and everything under it. With Track Changes on the text is marked deleted;
++/// otherwise its blocks go, and what follows keeps its own formatting.
++fn delete(s: &mut Session, v: &Value) -> CmdResult {
++    let r = section(s, v)?;
++    let (a, b) = selection(&s.doc, &r);
++    crate::cmd::controls::check_delete(s, &a, &b)?;
++    // A content control reaching across either end would be cut in two.
++    let inside = |p: &Pos| p.path.0.first().is_some_and(|i| r.contains(&(*i as usize)));
++    if s.doc.control_ranges(StoryRef::Body).iter().any(|c| inside(&c.start) != inside(&c.end)) {
++        return Err(CmdError::Failed("a content control is in the way".into()));
++    }
++    if s.doc.settings.track_changes {
++        s.sel = Selection { anchor: a, focus: b };
++        return s.run("text.delete", &json!({}));
++    }
++    let gone: Vec<Arc<Block>> = s.doc.body.drain(r.clone()).collect();
++    // The document ends with a paragraph that carries no section break.
++    if !s.doc.body.last().and_then(|b| b.as_para()).is_some_and(|p| p.section.is_none()) {
++        let mut end = wordcraft_doc::Paragraph::new();
++        // A heading's own style on the one paragraph left would leave an empty heading.
++        end.props.style = None;
++        s.doc.body.push(para_block(end));
++    }
++    let lost: BTreeSet<u32> = comment_ids(gone.iter().map(|b| &**b));
++    if !lost.is_empty() {
++        let kept = comment_ids(s.doc.body.iter().map(|b| &**b));
++        let roots: BTreeSet<u32> = lost.difference(&kept).copied().collect();
++        drop_comments(&mut s.doc, |root| roots.contains(&root));
++    }
++    s.sel = Selection::caret(s.doc.clamp(&Pos::body(r.start.min(s.doc.body.len().saturating_sub(1)), 0)));
++    s.goal_x = None;
++    sel_result(s)
++}
++
++/// The comments whose marks are in `blocks`, table cells included.
++fn comment_ids<'a>(blocks: impl Iterator<Item = &'a Block>) -> BTreeSet<u32> {
++    fn go(b: &Block, out: &mut BTreeSet<u32>, depth: usize) {
++        match b {
++            Block::Para(p) => out.extend(p.objects.iter().filter_map(|o| match o {
++                InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => Some(*id),
++                _ => None,
++            })),
++            Block::Table(t) if depth < wordcraft_doc::PARA_WALK_DEPTH => {
++                t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).for_each(|b| go(b, out, depth + 1));
++            }
++            Block::Table(_) => {}
++        }
++    }
++    let mut out = BTreeSet::new();
++    blocks.for_each(|b| go(b, &mut out, 0));
++    out
++}
++
++/// Remove the comment threads whose first comment `gone` names, with their text.
++fn drop_comments(doc: &mut Document, gone: impl Fn(u32) -> bool) {
++    let root = |mut id: u32| {
++        // A reply names the comment it answers; a file's loop of replies ends the walk.
++        for _ in 0..doc.comments.len() {
++            match doc.comments.get(&id).and_then(|c| c.parent) {
++                Some(up) => id = up,
++                None => break,
++            }
++        }
++        id
++    };
++    let ids: Vec<u32> = doc.comments.keys().copied().filter(|id| gone(root(*id))).collect();
++    for id in ids {
++        if let Some(c) = doc.comments.remove(&id) {
++            doc.parts.remove(&c.part);
++        }
++    }
++}
++
++fn export(s: &mut Session, v: &Value) -> CmdResult {
++    let r = section(s, v)?;
++    let path = p::req_str(v, "path")?.to_string();
++    let pdf = path.to_ascii_lowercase().ends_with(".pdf");
++    let mut doc = section_document(&s.doc, &r);
++    if pdf {
++        lock_numbers(&mut doc);
++    }
++    let opts = crate::cmd::file::pdf_export_options(s, v)?;
++    crate::cmd::file::radio_export_warning(&doc, &path, v).map_err(CmdError::Failed)?;
++    // A protected document's section keeps the password where the format can.
++    let password = s.password.as_ref().filter(|_| crate::io::can_encrypt(&path)).map(crate::io::Password::as_str);
++    crate::io::save_path_with(std::path::Path::new(&path), &doc, password, &opts).map_err(CmdError::Failed)?;
++    Ok(json!({"path": path, "blocks": r.len()}))
++}
++
++/// Body blocks `r` of `doc` as a document of their own, with its styles, page setup, headers and
++/// footers, and the notes, comments, text boxes and pictures they use. Its numbered headings and
++/// lists go on from where they stood, and a reference to something outside keeps its text.
++pub(crate) fn section_document(doc: &Document, r: &Range<usize>) -> Document {
++    let mut out = doc.clone();
++    number_from(doc, &mut out, r.start);
++    // The page setup of the section its end is in, unless a break ends it there.
++    let (at, mut sections) = (r.end.saturating_sub(1), doc.sections());
++    // Headers and footers a section doesn't set come from the one before, which may not be here.
++    let (mut headers, mut footers) = (wordcraft_doc::section::HeaderSet::default(), wordcraft_doc::section::HeaderSet::default());
++    let first = sections.iter().position(|(i, _)| *i >= r.start).unwrap_or(0);
++    for (_, sec) in sections.iter().take(first.saturating_add(1)) {
++        for (set, own) in [(&mut headers, &sec.headers), (&mut footers, &sec.footers)] {
++            set.default = own.default.or(set.default);
++            set.first = own.first.or(set.first);
++            set.even = own.even.or(set.even);
++        }
++    }
++    if let Some((_, sec)) = sections.drain(..).find(|(i, _)| *i >= at) {
++        out.last_section = sec.clone();
++    }
++    out.body = doc.body.get(r.clone()).unwrap_or_default().to_vec();
++    let plain_end = match out.body.last_mut().map(Arc::make_mut) {
++        Some(Block::Para(p)) => {
++            if p.section.take().is_some() {
++                p.touch();
++            }
++            true
++        }
++        _ => false,
++    };
++    if !plain_end {
++        out.body.push(para_block(wordcraft_doc::Paragraph::new()));
++    }
++    let opening = out.section_mut(0);
++    (opening.headers, opening.footers) = (headers, footers);
++    out.balance_controls();
++    out.balance_field_ranges();
++    drop_unused(doc, &mut out);
++    lock_outside_references(&mut out);
++    out
++}
++
++/// The blocks of `blocks` as plain values, for [`Document::media_of_blocks`].
++fn plain(blocks: &[Arc<Block>]) -> Vec<Block> {
++    blocks.iter().map(|b| (**b).clone()).collect()
++}
++
++/// Remove the notes, comments, text boxes and pictures of `from` that `out`'s text doesn't use, so
++/// a section sent on its own doesn't carry the rest of the document.
++fn drop_unused(from: &Document, out: &mut Document) {
++    let used: HashSet<StoryRef> = out.counted_stories().into_iter().collect();
++    out.parts.retain(|id, p| !matches!(p.kind, PartKind::Footnote | PartKind::Endnote) || used.contains(&StoryRef::Part(*id)));
++    let mut comments = BTreeSet::new();
++    for story in &used {
++        comments.extend(out.story(*story).map(|bl| comment_ids(bl.iter().map(|b| &**b))).unwrap_or_default());
++    }
++    drop_comments(out, |root| !comments.contains(&root));
++    out.prune_text_boxes();
++    let media = |d: &Document| -> BTreeSet<String> {
++        let parts = d.parts.values().map(|p| &p.blocks);
++        std::iter::once(&d.body).chain(parts).flat_map(|bl| d.media_of_blocks(&plain(bl)).into_keys()).collect()
++    };
++    // Only pictures the left-out text showed: others (a list's picture bullets) stay.
++    let (before, after) = (media(from), media(out));
++    out.media.retain(|k, _| after.contains(k) || !before.contains(k));
++}
++
++/// Numbered headings and lists go on counting from where they stood in `from` at block `start`.
++fn number_from(from: &Document, out: &mut Document, start: usize) {
++    let mut counters = Counters::default();
++    let mut seen: HashSet<u32> = HashSet::new();
++    let mut starts: Vec<(u32, u8, u32)> = Vec::new();
++    for path in from.para_paths(StoryRef::Body) {
++        let Some(p) = from.para(StoryRef::Body, &path) else { continue };
++        let at = p.props.numbering.or_else(|| from.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
++        if let Some(n) = at
++            && counters.next_label(&from.numbering, n.num, n.level).is_some()
++            && path.0.first().is_some_and(|i| *i as usize >= start)
++            && let Some(abs) = from.numbering.abstract_of(n.num)
++            && seen.insert(abs.id)
++            && let Some(values) = counters.values(&from.numbering, n.num)
++        {
++            // The first item of this list here: its number, and the numbers above it.
++            starts.extend(values.iter().enumerate().take(usize::from(n.level).saturating_add(1)).map(|(l, x)| (n.num, l as u8, *x)));
++        }
++        if p.section.is_some() {
++            counters.section_break(&from.numbering);
++        }
++    }
++    if starts.is_empty() {
++        return;
++    }
++    let numbering = Arc::make_mut(&mut out.numbering);
++    for (num, level, value) in starts {
++        if let Some(n) = numbering.nums.iter_mut().find(|n| n.id == num) {
++            n.start_overrides.retain(|(l, _)| *l != level);
++            n.start_overrides.push((level, value));
++        }
++    }
++}
++
++/// Lock the fields that show a place outside the document, so updating fields or printing keeps
++/// their text instead of showing an error.
++fn lock_outside_references(doc: &mut Document) {
++    let mut names: HashSet<String> = HashSet::new();
++    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
++    for story in stories {
++        for path in doc.para_paths(story) {
++            names.extend(doc.para(story, &path).into_iter().flat_map(|p| &p.objects).filter_map(|o| match o {
++                InlineObject::BookmarkStart { name } => Some(name.to_lowercase()),
++                _ => None,
++            }));
++        }
++    }
++    let outside = |instr: &str| {
++        let mut words = instr.split_whitespace();
++        let refers = words.next().is_some_and(|n| ["REF", "PAGEREF", "NOTEREF"].iter().any(|r| n.eq_ignore_ascii_case(r)));
++        refers && words.next().is_some_and(|name| !names.contains(&name.trim_matches('"').to_lowercase()))
++    };
++    lock_fields(doc, &outside);
++}
++
++/// Lock the captions' numbers, which would start again at 1 when the document is laid out.
++fn lock_numbers(doc: &mut Document) {
++    lock_fields(doc, &|instr| instr.split_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case("SEQ")));
++}
++
++fn lock_fields(doc: &mut Document, which: &dyn Fn(&str) -> bool) {
++    doc.fill_objects(
++        &|o| match o {
++            InlineObject::Field { instr, locked, .. } | InlineObject::FieldStart { instr, locked, .. } => !locked && which(instr),
++            _ => false,
++        },
++        &mut |o| {
++            if let InlineObject::Field { locked, dirty, .. } | InlineObject::FieldStart { locked, dirty, .. } = o {
++                *locked = true;
++                *dirty = false;
++            }
++        },
++    );
++}
+diff --git a/crates/engine/src/io.rs b/crates/engine/src/io.rs
+index 5f6c000..654f560 100644
+--- a/crates/engine/src/io.rs
++++ b/crates/engine/src/io.rs
+@@ -77,12 +77,124 @@ pub struct ExportOptions {
+     /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
+     /// insertion and deletion marks and colours the screen shows (#5232).
+     pub revisions: wordcraft_layout::display::MarkupOptions,
++    /// What a PDF holds and how its pictures go in (File › Export › PDF).
++    pub pdf: PdfChoices,
++    /// The password that opens a PDF export.
++    pub pdf_password: Option<Password>,
+     /// A PDF or page image is written only if nothing in it is silently missing (a character no
+     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
+     /// `strict: …` (#6005). Ignored for other formats.
+     pub strict: bool,
+ }
+ 
++/// The choices of a PDF export. The default writes everything as it is.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct PdfChoices {
++    /// `1-3,5`; empty: every page.
++    pub pages: String,
++    /// Reduce pictures to `ppi` pixels an inch at the size they show, those above `above`.
++    pub reduce: bool,
++    pub ppi: u16,
++    pub above: u16,
++    pub compression: PictureCompression,
++    pub quality: PictureQuality,
++    /// Bookmarks from the headings down to `bookmarkLevels` (1 to 9).
++    pub bookmarks: bool,
++    pub bookmark_levels: u8,
++    /// Open the file with its bookmarks showing.
++    pub show_bookmarks: bool,
++    pub links: bool,
++    /// Tags for screen readers.
++    pub tagged: bool,
++    /// Title, author, subject and keywords.
++    pub properties: bool,
++    pub fast_web_view: bool,
++    /// Pack the file's structure too (PDF 1.5).
++    pub compact: bool,
++}
++
++impl Default for PdfChoices {
++    fn default() -> Self {
++        PdfChoices {
++            pages: String::new(),
++            reduce: false,
++            ppi: 150,
++            above: 225,
++            compression: PictureCompression::Keep,
++            quality: PictureQuality::Maximum,
++            bookmarks: true,
++            bookmark_levels: 9,
++            show_bookmarks: false,
++            links: true,
++            tagged: true,
++            properties: true,
++            fast_web_view: false,
++            compact: false,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PictureCompression {
++    #[default]
++    Keep,
++    Auto,
++    Jpeg,
++    Zip,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PictureQuality {
++    Minimum,
++    Low,
++    Medium,
++    High,
++    Maximum,
++}
++
++impl PictureQuality {
++    /// The JPEG quality, 1 to 100.
++    fn jpeg(self) -> u8 {
++        match self {
++            Self::Minimum => 25,
++            Self::Low => 45,
++            Self::Medium => 65,
++            Self::High => 80,
++            Self::Maximum => 92,
++        }
++    }
++}
++
++impl PdfChoices {
++    /// The choices as the PDF writer takes them, all but the pages, which the layout numbers.
++    pub(crate) fn apply(&self, pdf: &mut wordcraft_pdf::PdfOptions) {
++        pdf.pictures = wordcraft_pdf::Pictures {
++            reduce: self.reduce.then(|| (self.ppi.max(36), self.above.max(self.ppi).max(36))),
++            compression: match self.compression {
++                PictureCompression::Keep => wordcraft_pdf::Compression::Keep,
++                PictureCompression::Auto => wordcraft_pdf::Compression::Auto,
++                PictureCompression::Jpeg => wordcraft_pdf::Compression::Jpeg,
++                PictureCompression::Zip => wordcraft_pdf::Compression::Zip,
++            },
++            quality: self.quality.jpeg(),
++        };
++        pdf.bookmark_levels = match self.bookmark_levels {
++            _ if !self.bookmarks => 0,
++            n @ 0..9 => n.max(1),
++            _ => u8::MAX,
++        };
++        pdf.show_bookmarks = self.show_bookmarks;
++        pdf.links = self.links;
++        pdf.tagged = self.tagged;
++        pdf.properties = self.properties;
++        pdf.fast_web_view = self.fast_web_view;
++        pdf.compact = self.compact;
++    }
++}
++
+ /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).
+ #[derive(Clone, Default, PartialEq, Eq)]
+ pub struct Password(zeroize::Zeroizing<String>);
+diff --git a/crates/engine/src/prefs.rs b/crates/engine/src/prefs.rs
+index 40d09fc..afea265 100644
+--- a/crates/engine/src/prefs.rs
++++ b/crates/engine/src/prefs.rs
+@@ -21,6 +21,9 @@ pub struct Prefs {
+     /// balloons beside each page and tracked changes as marked up; HTML, Markdown and text
+     /// copies end with the comments (`file.printMarkup`).
+     pub print_markup: bool,
++    /// Proper Title Case always capitalises a title's last word (`format.titleLastWord`). Off, a preposition or an
++    /// article at the end stays small, like any other.
++    pub title_last_word: bool,
+     /// Language › Detect language automatically (per user, as in Word).
+     pub detect_language: bool,
+     /// Set Proofing Language › Set As Default: overrides the interface language for future
+@@ -87,6 +90,7 @@ impl Default for Prefs {
+             count_notes: true,
+             markup: Default::default(),
+             print_markup: false,
++            title_last_word: false,
+             typing_replaces_selection: true,
+             paste_adjusts_spacing: true,
+             insert_key_overtype: false,
+diff --git a/crates/engine/src/strict.rs b/crates/engine/src/strict.rs
+index 75bc95f..d0a9492 100644
+--- a/crates/engine/src/strict.rs
++++ b/crates/engine/src/strict.rs
+@@ -193,14 +193,29 @@ pub fn strict_report(
+ /// The PDF export's options for `opts`: the one place they are built, shared by the export and
+ /// its strict check.
+ pub(crate) fn pdf_options(opts: &ExportOptions) -> wordcraft_pdf::PdfOptions {
+-    wordcraft_pdf::PdfOptions {
++    let mut pdf = wordcraft_pdf::PdfOptions {
+         include_markup: opts.markup,
+         comments: opts.markup && opts.comments,
+         numeral: opts.numeral,
+         revisions: opts.revisions.clone(),
+         bookmark_error: crate::locale::bookmark_error(),
+         ..Default::default()
+-    }
++    };
++    opts.pdf.apply(&mut pdf);
++    pdf
++}
++
++/// The key of a locked PDF is made from fresh chance.
++#[cfg(not(target_arch = "wasm32"))]
++fn lock(password: &crate::io::Password) -> Result<wordcraft_pdf::Lock, String> {
++    let mut seed = [0; 32];
++    getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
++    Ok(wordcraft_pdf::Lock { password: password.as_str().to_owned(), seed })
++}
++
++#[cfg(target_arch = "wasm32")]
++fn lock(_: &crate::io::Password) -> Result<wordcraft_pdf::Lock, String> {
++    Err("a PDF can't be given a password in the browser".into())
+ }
+ 
+ /// What a page image shows: the display options `file.exportPng` renders with.
+@@ -226,12 +241,21 @@ pub(crate) fn pdf_report(doc: &Document, opts: &ExportOptions) -> StrictReport {
+ /// The PDF of `doc`; with `opts.strict`, only if nothing is missing, laid out once for the check
+ /// and the export.
+ pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions, inspect: impl FnOnce(&DocLayout)) -> Result<Vec<u8>, String> {
+-    let pdf = pdf_options(opts);
+-    let (bytes, lay) = if opts.strict {
++    let mut pdf = pdf_options(opts);
++    if let Some(password) = opts.pdf_password.as_ref().filter(|p| !p.as_str().is_empty()) {
++        pdf.lock = Some(lock(password)?);
++    }
++    let pages = opts.pdf.pages.trim();
++    let (bytes, lay) = if opts.strict || !pages.is_empty() {
+         let lay = pdf_layout(doc, &pdf);
+-        let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
+-        if !report.passed() {
+-            return Err(report.refusal());
++        if opts.strict {
++            let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
++            if !report.passed() {
++                return Err(report.refusal());
++            }
++        }
++        if !pages.is_empty() {
++            pdf.pages = Some(crate::print::parse_page_range(pages, lay.pages.len())?);
+         }
+         let bytes = wordcraft_pdf::export_layout(doc, &lay, &pdf).map_err(|e| e.to_string())?;
+         (bytes, lay)
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index e501ec4..edd1ebb 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -20,6 +20,7 @@ mod fit_one_page;
+ mod font_sizes;
+ mod fonts;
+ mod format_painter;
++mod heading_sections;
+ mod home_borders_cells;
+ mod ime_noop;
+ mod linked_styles;
+diff --git a/crates/engine/src/tests/heading_sections.rs b/crates/engine/src/tests/heading_sections.rs
+new file mode 100644
+index 0000000..4cdc44e
+--- /dev/null
++++ b/crates/engine/src/tests/heading_sections.rs
+@@ -0,0 +1,134 @@
++//! A heading's menu in the Navigation pane: promote, demote, select, delete and export the heading
++//! with everything under it.
++
++use serde_json::{Value, json};
++use wordcraft_doc::{Document, InlineObject, Pos, StoryRef};
++
++use crate::Session;
++
++fn run(s: &mut Session, id: &str, v: Value) -> Value {
++    s.run(id, &v).unwrap_or_else(|e| panic!("{id}({v}): {e}"))
++}
++
++fn text(d: &Document) -> String {
++    d.plain_text(StoryRef::Body)
++}
++
++/// Heading 1 "One", "a", Heading 2 "Two", "b", Heading 1 "Three", "c".
++fn doc() -> Session {
++    let mut s = Session::new(Document::new());
++    run(&mut s, "document.setText", json!({"text": "One\na\nTwo\nb\nThree\nc"}));
++    for (i, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1")] {
++        s.sel = crate::Selection::caret(Pos::body(i, 0));
++        run(&mut s, "para.style", json!({"style": style}));
++    }
++    s
++}
++
++fn styles(d: &Document) -> Vec<String> {
++    d.body.iter().filter_map(|b| b.as_para()).map(|p| p.props.style.clone().unwrap_or_default()).collect()
++}
++
++#[test]
++fn delete_section_takes_the_heading_and_what_is_under_it() {
++    let mut s = doc();
++    run(&mut s, "outline.deleteSection", json!({"block": 0}));
++    assert_eq!(text(&s.doc), "Three\nc");
++    assert_eq!(styles(&s.doc), ["Heading1", ""], "what follows keeps its own style");
++    run(&mut s, "edit.undo", json!({}));
++    assert_eq!(text(&s.doc), "One\na\nTwo\nb\nThree\nc");
++    run(&mut s, "outline.deleteSection", json!({"block": 2}));
++    assert_eq!(text(&s.doc), "One\na\nThree\nc");
++    // The last section, then the only one left: a document always has a paragraph.
++    run(&mut s, "outline.deleteSection", json!({"block": 2}));
++    assert_eq!(text(&s.doc), "One\na");
++    run(&mut s, "outline.deleteSection", json!({"block": 0}));
++    assert_eq!((text(&s.doc), s.doc.body.len()), (String::new(), 1));
++    assert!(doc().run("outline.deleteSection", &json!({"block": 1})).is_err(), "body text isn't a section");
++}
++
++#[test]
++fn delete_section_is_tracked_with_track_changes_on() {
++    let mut s = doc();
++    run(&mut s, "review.trackChanges", json!({"on": true}));
++    run(&mut s, "outline.deleteSection", json!({"block": 2}));
++    assert!(text(&s.doc).contains("Two"), "the text stays, marked deleted");
++    run(&mut s, "review.acceptAll", json!({}));
++    assert_eq!(text(&s.doc), "One\na\nThree\nc");
++}
++
++#[test]
++fn promote_and_demote_keep_the_sections_shape() {
++    let mut s = doc();
++    run(&mut s, "outline.demoteSection", json!({"block": 0}));
++    assert_eq!(styles(&s.doc), ["Heading2", "", "Heading3", "", "Heading1", ""]);
++    run(&mut s, "outline.promoteSection", json!({"block": 0}));
++    assert_eq!(styles(&s.doc), ["Heading1", "", "Heading2", "", "Heading1", ""]);
++    assert!(s.run("outline.promoteSection", &json!({"block": 0})).is_err());
++}
++
++#[test]
++fn select_section_works_in_print_layout() {
++    let mut s = doc();
++    run(&mut s, "outline.selectSection", json!({"block": 2}));
++    assert_eq!(s.sel.ordered(), (Pos::body(2, 0), Pos::body(3, 1)));
++}
++
++/// The section goes into a file of its own with only its own comments, and its numbers carry on.
++#[test]
++fn export_section_writes_only_the_section() {
++    let mut s = doc();
++    for block in [1, 5] {
++        s.sel = crate::Selection { anchor: Pos::body(block, 0), focus: Pos::body(block, 1) };
++        run(&mut s, "review.newComment", json!({"text": format!("note {block}")}));
++    }
++    assert_eq!(s.doc.comments.len(), 2);
++    let before = s.doc.clone();
++    let dir = std::env::temp_dir().join(format!("wordcraft-heading-sections-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join("three.docx");
++    run(&mut s, "outline.exportSection", json!({"block": 4, "path": path.to_string_lossy()}));
++    let (out, _) = crate::io::open_path_with(&path, None).unwrap();
++    assert_eq!((text(&out).as_str(), out.comments.len()), ("Three\nc", 1));
++    assert!(s.doc.same_content(&before), "the open document stays as it is");
++    let pdf = dir.join("three.pdf");
++    run(&mut s, "outline.exportSection", json!({"block": 4, "path": pdf.to_string_lossy(), "options": {"compression": "auto"}}));
++    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
++    std::fs::remove_dir_all(&dir).ok();
++}
++
++#[test]
++fn a_sections_numbers_go_on_from_the_document() {
++    let mut s = Session::new(Document::new());
++    run(&mut s, "document.setText", json!({"text": "x\ny\nHead\nz\nw"}));
++    for i in [0, 1, 3, 4] {
++        s.sel = crate::Selection::caret(Pos::body(i, 0));
++        if i == 0 {
++            run(&mut s, "para.numbering", json!({}));
++        } else {
++            let n = s.doc.body[0].as_para().unwrap().props.numbering;
++            s.doc.para_mut(StoryRef::Body, &Pos::body(i, 0).path).unwrap().props.numbering = n;
++        }
++    }
++    let n = s.doc.body[0].as_para().unwrap().props.numbering.unwrap();
++    let d = crate::cmd::outline::section_document(&s.doc, &(2..5));
++    let mut c = wordcraft_doc::numbering::Counters::default();
++    let labels: Vec<String> = (0..2).map(|_| c.next_label(&d.numbering, n.num, n.level).unwrap().0).collect();
++    assert_eq!(labels, ["3.", "4."]);
++}
++
++#[test]
++fn a_reference_to_another_section_keeps_its_text() {
++    let mut s = doc();
++    let field = InlineObject::Field {
++        instr: " REF elsewhere \\h ".into(),
++        result: "Figure 7".into(),
++        locked: false,
++        dirty: false,
++        code: false,
++        form: String::new(),
++    };
++    s.doc.para_mut(StoryRef::Body, &Pos::body(5, 0).path).unwrap().insert_object(1, field, &Default::default()).unwrap();
++    let d = crate::cmd::outline::section_document(&s.doc, &(4..6));
++    assert!(crate::cmd::references::output_fields(&d).is_none(), "nothing turns into an error when it is printed");
++}
+diff --git a/crates/pdf/Cargo.toml b/crates/pdf/Cargo.toml
+index 80c33d8..da188b5 100644
+--- a/crates/pdf/Cargo.toml
++++ b/crates/pdf/Cargo.toml
+@@ -14,7 +14,7 @@ wordcraft-geom = { workspace = true, features = ["image"] }
+ wordcraft-fonts = { workspace = true }
+ wordcraft-layout = { workspace = true }
+ craft-metafile = { workspace = true }
+-craft-pdf = { workspace = true }
++craft-pdf = { workspace = true, features = ["cos"] }
+ kurbo = { workspace = true }
+ image = { workspace = true }
+ thiserror = { workspace = true }
+diff --git a/crates/pdf/src/export.rs b/crates/pdf/src/export.rs
+index 3a0e9c4..54a13ea 100644
+--- a/crates/pdf/src/export.rs
++++ b/crates/pdf/src/export.rs
+@@ -51,7 +51,7 @@ fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Re
+     let mut outlined = HashSet::new();
+     loop {
+         match write_attempt(doc, lay, opts, &pages, &outlined)? {
+-            Attempt::Done(bytes) => return Ok(bytes),
++            Attempt::Done(bytes, bookmarks) => return crate::finish::finish(bytes, opts, bookmarks),
+             Attempt::BadFont(id, msg) if outlined.len() < MAX_OUTLINED_FONTS && outlined.insert(id) => {
+                 log::warn!("PDF: {msg}; its text is drawn as outlines");
+             }
+@@ -65,7 +65,8 @@ const MAX_OUTLINED_FONTS: usize = 32;
+ 
+ /// One try at writing the PDF.
+ enum Attempt {
+-    Done(Vec<u8>),
++    /// The file, and whether it has bookmarks.
++    Done(Vec<u8>, bool),
+     /// The face with this id could not be embedded (and why).
+     BadFont(u32, String),
+ }
+@@ -120,7 +121,9 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
+         figure_links: Vec::new(),
+         bookmarks: std::cell::OnceCell::new(),
+     };
+-    if let Some(o) = ex.outline(pages) {
++    let outline = ex.outline(pages);
++    let bookmarks = outline.is_some();
++    if let Some(o) = outline {
+         pdf.set_outline(o);
+     }
+     for sheet in sheets {
+@@ -164,8 +167,8 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
+         return Err(error);
+     }
+     match writer.finish() {
+-        Ok(bytes) if titled => Ok(Attempt::Done(crate::viewer_prefs::display_doc_title(bytes))),
+-        Ok(bytes) => Ok(Attempt::Done(bytes)),
++        Ok(bytes) if titled => Ok(Attempt::Done(crate::viewer_prefs::display_doc_title(bytes), bookmarks)),
++        Ok(bytes) => Ok(Attempt::Done(bytes, bookmarks)),
+         Err(WriteError::Serialization(error)) => match *error {
+             KrillaError::Font(font, msg) => {
+                 let bad = ex.fonts.iter().find(|(_, (_, f))| f.as_ref() == Some(&font));
+diff --git a/crates/pdf/src/exporter.rs b/crates/pdf/src/exporter.rs
+index f45eee8..dc3324e 100644
+--- a/crates/pdf/src/exporter.rs
++++ b/crates/pdf/src/exporter.rs
+@@ -30,6 +30,9 @@ pub(crate) enum LinkTag {
+     Standalone((usize, usize)),
+ }
+ 
++/// A picture as embedded: its media key, the brightness and contrast baked in, and the size it is shown at.
++type PictureKey = (String, i32, i32, (u32, u32));
++
+ pub(crate) struct LinkRect {
+     pub(crate) x0: f32,
+     pub(crate) y0: f32,
+@@ -61,7 +64,7 @@ pub(crate) struct Exporter<'a> {
+     pub(crate) cmaps: HashMap<u32, Arc<HashMap<u32, char>>>,
+     /// Embedded pictures by media key and the brightness and contrast baked into them, so one
+     /// picture with the same corrections is embedded once however often it's drawn.
+-    pub(crate) images: HashMap<(String, i32, i32), Option<Image>>,
++    pub(crate) images: HashMap<PictureKey, Option<Image>>,
+     /// Parsed metafiles by media key (`None`: not readable).
+     pub(crate) vectors: HashMap<String, Option<Arc<Vector>>>,
+     pub(crate) tags: Vec<TagEntry>,
+@@ -148,14 +151,20 @@ impl Exporter<'_> {
+         v
+     }
+ 
+-    fn image(&mut self, key: &str, fx: PicFx) -> Option<Image> {
++    /// `size` is how large the whole picture is shown, in points: with pictures reduced to a resolution, one that is
++    /// shown at two sizes is embedded at both.
++    fn image(&mut self, key: &str, fx: PicFx, size: (f32, f32)) -> Option<Image> {
+         // Corrected pixels are embedded apart from the picture's own (#1711, #1766).
+         let fx = fx.clamped();
+-        let cache_key = (key.to_string(), fx.bright, fx.contrast);
++        let pictures = self.opts.pictures;
++        let shown = if pictures.reduce.is_some() { (size.0.round() as u32, size.1.round() as u32) } else { (0, 0) };
++        let cache_key = (key.to_string(), fx.bright, fx.contrast, shown);
+         if let Some(i) = self.images.get(&cache_key) {
+             return i.clone();
+         }
+-        let img = self.doc.media.get(key).and_then(|d| load_image(d, fx));
++        let img = self.doc.media.get(key).and_then(|d| {
++            if pictures.untouched() { load_image(d, fx) } else { super::picture::load_pixels(d, fx).and_then(|embed| pictures.apply(embed, size)) }
++        });
+         if img.is_none() {
+             log::warn!("PDF: picture {key:?} could not be decoded");
+         }
+diff --git a/crates/pdf/src/exporter/draw.rs b/crates/pdf/src/exporter/draw.rs
+index 510f059..7fd7586 100644
+--- a/crates/pdf/src/exporter/draw.rs
++++ b/crates/pdf/src/exporter/draw.rs
+@@ -448,15 +448,15 @@ impl Exporter<'_> {
+             vector_picture(self, s, &v, rect, crop, &clip, alpha);
+             return;
+         }
+-        let Some(img) = self.image(media, fx) else {
++        let [cl, ct, vis_w, vis_h] = wordcraft_layout::crop_window(*crop).map(|v| v as f32);
++        let (fw, fh) = (rect.w / vis_w, rect.h / vis_h);
++        let Some(img) = self.image(media, fx, (fw, fh)) else {
+             s.set_stroke(None);
+             s.set_fill(Some(fill(Rgb(0xD0, 0xD0, 0xD0), 1.0)));
+             s.draw_path(&clip);
+             s.set_fill(None);
+             return;
+         };
+-        let [cl, ct, vis_w, vis_h] = wordcraft_layout::crop_window(*crop).map(|v| v as f32);
+-        let (fw, fh) = (rect.w / vis_w, rect.h / vis_h);
+         let Some(size) = Size::from_wh(fw.max(0.01), fh.max(0.01)) else { return };
+         let fade = alpha < 0.999;
+         if fade {
+diff --git a/crates/pdf/src/exporter/nav.rs b/crates/pdf/src/exporter/nav.rs
+index 2dc25b7..b4cd805 100644
+--- a/crates/pdf/src/exporter/nav.rs
++++ b/crates/pdf/src/exporter/nav.rs
+@@ -169,6 +169,9 @@ impl Exporter<'_> {
+                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
+                 let Some(p) = self.doc.para(StoryRef::Body, path) else { continue };
+                 let Some(level) = self.doc.styles.resolve_para(&p.props).outline_level else { continue };
++                if level >= self.opts.bookmark_levels {
++                    continue;
++                }
+                 let first = first_heading_line(para);
+                 if !(*l0..*l1).contains(&first) {
+                     continue;
+diff --git a/crates/pdf/src/finish.rs b/crates/pdf/src/finish.rs
+new file mode 100644
+index 0000000..f668765
+--- /dev/null
++++ b/crates/pdf/src/finish.rs
+@@ -0,0 +1,176 @@
++//! What is done to a finished PDF: opening with its bookmarks showing, a password, a smaller or a web-ready file.
++
++use super::Arc;
++use super::options::{PdfError, PdfOptions};
++use craft_pdf::cos::{Algorithm, CosError, Document, NewEncryption, Object, SaveOptions, write_full, write_linearized};
++
++/// A password to open the file, and the chance its key is made from.
++#[derive(Clone)]
++pub struct Lock {
++    pub password: String,
++    pub seed: [u8; 32],
++}
++
++impl std::fmt::Debug for Lock {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("Lock(***)")
++    }
++}
++
++/// Printing, copying and everything else are allowed once the file is open.
++const ALLOW_ALL: i32 = -4;
++
++impl From<CosError> for PdfError {
++    fn from(error: CosError) -> Self {
++        Self::Write(error.to_string())
++    }
++}
++
++/// `bytes` as `opts` wants them written; the same bytes when it asks for nothing more.
++pub(crate) fn finish(bytes: Vec<u8>, opts: &PdfOptions, bookmarks: bool) -> Result<Vec<u8>, PdfError> {
++    let show = opts.show_bookmarks && bookmarks;
++    if !(show || opts.fast_web_view || opts.compact || opts.lock.is_some()) {
++        return Ok(bytes);
++    }
++    let mut doc = Document::open(Arc::new(bytes))?;
++    if show && let Some(root) = doc.root() {
++        let mut catalog = doc.get(root).as_dict().cloned().ok_or_else(|| PdfError::Write("the file has no catalog".into()))?;
++        catalog.set(b"PageMode".to_vec(), Object::name("UseOutlines"));
++        doc.set_existing(root, catalog)?;
++    }
++    if let Some(lock) = &opts.lock {
++        doc.set_encryption(&NewEncryption {
++            algorithm: Algorithm::Aes256,
++            user_password: &lock.password,
++            owner_password: &lock.password,
++            permissions: ALLOW_ALL,
++            encrypt_metadata: true,
++            seed: lock.seed,
++        })?;
++    }
++    let save = SaveOptions { object_streams: opts.compact, ..Default::default() };
++    Ok(if opts.fast_web_view { write_linearized(&doc, &save)? } else { write_full(&doc, &save)? })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Compression, Pictures, export};
++    use wordcraft_doc::para::{InlineObject, Paragraph};
++    use wordcraft_doc::props::CharProps;
++
++    /// A title and two levels of headings, then a 1200 × 900 photograph 4 inches wide.
++    fn doc() -> wordcraft_doc::Document {
++        let mut d = wordcraft_doc::Document::new();
++        d.core.title = "Options".into();
++        d.core.creator = "Somebody".into();
++        let noise = |x: u32, y: u32| (x.wrapping_mul(73) ^ y.wrapping_mul(151)) % 23;
++        let photo = image::RgbaImage::from_fn(1200, 900, |x, y| {
++            image::Rgba([(x / 5 + noise(x, y)) as u8, (y / 4 + noise(y, x)) as u8, ((x + y) / 9) as u8, 255])
++        });
++        let png = wordcraft_geom::picture::encode_format(&photo.into(), image::ImageFormat::Png).unwrap();
++        d.media.insert("photo.png".into(), Arc::new(png));
++        let mut p = Paragraph::new();
++        let image = InlineObject::Image {
++            media: "photo.png".into(),
++            w: 288.0,
++            h: 216.0,
++            alt: "photo".into(),
++            float: Default::default(),
++            crop: [0.0; 4],
++            fx: Default::default(),
++            ole: None,
++        };
++        p.insert_object(0, image, &CharProps::default()).unwrap();
++        d.body = [
++            Paragraph::with_text("One", CharProps::default()).styled("Heading1"),
++            Paragraph::with_text("One and a half", CharProps::default()).styled("Heading2"),
++            p,
++        ]
++        .into_iter()
++        .map(|p| Arc::new(wordcraft_doc::Block::Para(p)))
++        .collect();
++        d
++    }
++
++    fn open(bytes: &[u8]) -> Document {
++        Document::open(Arc::new(bytes.to_vec())).unwrap()
++    }
++
++    /// The sizes of the pictures in the file.
++    fn pictures(bytes: &[u8]) -> Vec<(i64, i64, Vec<u8>)> {
++        open(bytes)
++            .scan_objects()
++            .filter_map(|(_, o)| {
++                let d = o.as_dict()?;
++                let filter = || d.name(b"Filter").map(<[u8]>::to_vec).or_else(|| Some(d.get(b"Filter")?.as_array()?.last()?.as_name()?.to_vec()));
++                (d.name(b"Subtype") == Some(b"Image")).then(|| Some((d.int(b"Width")?, d.int(b"Height")?, filter()?)))?
++            })
++            .collect()
++    }
++
++    #[test]
++    fn pictures_are_reduced_and_compressed() {
++        let whole = export(&doc(), &PdfOptions::default()).unwrap();
++        assert_eq!(pictures(&whole), [(1200, 900, b"FlateDecode".to_vec())]);
++        let small = |compression, quality| {
++            export(&doc(), &PdfOptions { pictures: Pictures { reduce: Some((150, 225)), compression, quality }, ..Default::default() }).unwrap()
++        };
++        let medium = small(Compression::Auto, 65);
++        assert_eq!(pictures(&medium), [(600, 450, b"DCTDecode".to_vec())]);
++        assert_eq!(pictures(&small(Compression::Zip, 65)), [(600, 450, b"FlateDecode".to_vec())]);
++        assert!(small(Compression::Auto, 25).len() < medium.len());
++        assert!(medium.len() * 3 < whole.len());
++    }
++
++    #[test]
++    fn bookmarks_go_as_deep_as_asked_and_show() {
++        let catalog = |opts: &PdfOptions| {
++            let bytes = export(&doc(), opts).unwrap();
++            let d = open(&bytes);
++            let c = d.get(d.root().unwrap()).as_dict().cloned().unwrap();
++            let titles =
++                d.scan_objects().filter_map(|(_, o)| o.as_dict().filter(|o| o.contains(b"Dest") && o.contains(b"Title")).map(|_| ())).count();
++            (c.name(b"PageMode").map(<[u8]>::to_vec), titles)
++        };
++        assert_eq!(catalog(&PdfOptions { show_bookmarks: true, ..Default::default() }), (Some(b"UseOutlines".to_vec()), 2));
++        assert_eq!(catalog(&PdfOptions { bookmark_levels: 1, ..Default::default() }).1, 1);
++        assert_eq!(catalog(&PdfOptions { bookmark_levels: 0, show_bookmarks: true, ..Default::default() }), (None, 0));
++    }
++
++    #[test]
++    fn a_password_is_needed_to_open_a_locked_file() {
++        for (fast_web_view, compact) in [(false, false), (true, false), (false, true)] {
++            let lock = Some(Lock { password: "sesame".into(), seed: [7; 32] });
++            let bytes = Arc::new(export(&doc(), &PdfOptions { lock, fast_web_view, compact, ..Default::default() }).unwrap());
++            assert!(Document::open_with_password(bytes.clone(), None).is_err() || !open(&bytes).security().is_some_and(|s| s.has_key()));
++            assert!(Document::open_with_password(bytes.clone(), Some("open")).is_err());
++            let d = Document::open_with_password(bytes, Some("sesame")).unwrap();
++            assert!(d.security().unwrap().permissions().copy());
++        }
++    }
++
++    #[test]
++    fn a_web_ready_or_packed_file_is_still_the_document() {
++        let plain = export(&doc(), &PdfOptions::default()).unwrap();
++        let web = export(&doc(), &PdfOptions { fast_web_view: true, ..Default::default() }).unwrap();
++        assert!(web.windows(11).take(1024).any(|w| w == b"/Linearized"));
++        let packed = export(&doc(), &PdfOptions { compact: true, ..Default::default() }).unwrap();
++        assert!(packed.len() < plain.len());
++        for bytes in [&web, &packed] {
++            assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 1);
++            assert_eq!(pictures(bytes), pictures(&plain));
++        }
++    }
++
++    #[test]
++    fn the_documents_properties_can_stay_out() {
++        let has = |properties| {
++            let bytes = export(&doc(), &PdfOptions { properties, compress: false, ..Default::default() }).unwrap();
++            let raw = String::from_utf8_lossy(&bytes).into_owned();
++            (raw.contains("Somebody"), raw.contains("DisplayDocTitle"))
++        };
++        assert_eq!(has(true), (true, true));
++        assert_eq!(has(false), (false, false));
++    }
++}
+diff --git a/crates/pdf/src/lib.rs b/crates/pdf/src/lib.rs
+index bc1cf72..8854536 100644
+--- a/crates/pdf/src/lib.rs
++++ b/crates/pdf/src/lib.rs
+@@ -56,11 +56,13 @@ use wordcraft_layout::{DocLayout, LayoutCache, NumeralMode, Page, Placed, layout
+ 
+ mod export;
+ mod exporter;
++mod finish;
+ mod glyphs;
+ mod metadata;
+ mod options;
+ mod paint;
+ mod picture;
++mod pictures;
+ mod tags;
+ mod viewer_prefs;
+ 
+@@ -69,6 +71,7 @@ use export::Fit;
+ pub use export::{export, export_and_layout, export_layout};
+ #[cfg(test)]
+ use exporter::Exporter;
++pub use finish::Lock;
+ #[cfg(test)]
+ use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, split_clusters_with_actual, visual_order};
+ pub use metadata::reads_as_date;
+@@ -79,6 +82,7 @@ pub use options::{PdfError, PdfOptions, WATERMARK_MAX_CHARS};
+ use paint::shape_path;
+ #[cfg(test)]
+ use picture::{load_image, load_image_within};
++pub use pictures::{Compression, Pictures};
+ 
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/pdf/src/metadata.rs b/crates/pdf/src/metadata.rs
+index 256897e..f7b12b8 100644
+--- a/crates/pdf/src/metadata.rs
++++ b/crates/pdf/src/metadata.rs
+@@ -4,24 +4,26 @@ use super::{DateTime, Document, Metadata};
+ pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
+     let c = &doc.core;
+     let mut m = Metadata { creator: "WordCraft".into(), producer: "WordCraft".into(), ..Default::default() };
+-    let title = opts.title.clone().unwrap_or_else(|| c.title.clone());
++    let title = opts.title.clone().unwrap_or_else(|| if opts.properties { c.title.clone() } else { String::new() });
+     if !title.trim().is_empty() {
+         m.title = Some(title);
+     }
+     // "Remove personal information from file properties on save" covers the PDF's author too:
+     // the document's creator is left out (an author the caller names is still written).
+-    let kept = if doc.settings.remove_personal_info { String::new() } else { c.creator.clone() };
++    let kept = if doc.settings.remove_personal_info || !opts.properties { String::new() } else { c.creator.clone() };
+     let author = opts.author.clone().unwrap_or(kept);
+     if !author.trim().is_empty() {
+         m.authors = vec![author];
+     }
+-    if !c.subject.trim().is_empty() {
++    if !opts.properties {
++        // Nothing of the subject, the comments or the keywords.
++    } else if !c.subject.trim().is_empty() {
+         m.description = Some(c.subject.clone());
+     } else if !c.description.trim().is_empty() {
+         m.description = Some(c.description.clone());
+     }
+     let kw: Vec<String> = c.keywords.split([',', ';']).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+-    if !kw.is_empty() {
++    if opts.properties && !kw.is_empty() {
+         m.keywords = kw;
+     }
+     let date = parse_iso(&c.created).or_else(|| now_unix().map(civil));
+diff --git a/crates/pdf/src/options.rs b/crates/pdf/src/options.rs
+index f23954f..686e690 100644
+--- a/crates/pdf/src/options.rs
++++ b/crates/pdf/src/options.rs
+@@ -43,6 +43,19 @@ pub struct PdfOptions {
+     /// they print nothing, and a printer driver can't fit a page with annotations to the paper
+     /// (#4734).
+     pub links: bool,
++    /// The title, author, subject and keywords of the document go into the file.
++    pub properties: bool,
++    /// Headings down to this level are the file's bookmarks; 0: none.
++    pub bookmark_levels: u8,
++    /// A reader opens the file with its bookmarks showing.
++    pub show_bookmarks: bool,
++    pub pictures: super::Pictures,
++    /// The first page shows while the rest of the file downloads.
++    pub fast_web_view: bool,
++    /// Pack the file's structure, which a PDF 1.5 reader (2003) opens.
++    pub compact: bool,
++    /// A password to open the file.
++    pub lock: Option<super::Lock>,
+     /// Print on this paper (width, height in points) instead of each page's own size: the page
+     /// is scaled to fit and centred, the paper turned to the page's orientation (Scale to paper
+     /// size, #2108). `None` keeps the document's page sizes.
+@@ -108,6 +121,13 @@ impl Default for PdfOptions {
+             comments: false,
+             compress: true,
+             links: true,
++            properties: true,
++            bookmark_levels: u8::MAX,
++            show_bookmarks: false,
++            pictures: Default::default(),
++            fast_web_view: false,
++            compact: false,
++            lock: None,
+             paper: None,
+             numeral: NumeralMode::Arabic,
+             revisions: wordcraft_layout::display::MarkupOptions::default(),
+diff --git a/crates/pdf/src/picture.rs b/crates/pdf/src/picture.rs
+index 7848dd2..278d232 100644
+--- a/crates/pdf/src/picture.rs
++++ b/crates/pdf/src/picture.rs
+@@ -234,6 +234,27 @@ pub(crate) fn load_image(data: &Arc<Vec<u8>>, fx: PicFx) -> Option<Image> {
+     load_image_within(data, fx, wordcraft_geom::MAX_DECODED_BYTES)
+ }
+ 
++/// A picture's pixels and, when nothing was done to it, its own JPEG bytes.
++pub(crate) struct Embed {
++    pub(crate) pixels: image::DynamicImage,
++    pub(crate) jpeg: Option<Arc<Vec<u8>>>,
++}
++
++/// The picture [`load_image`] embeds, still to be reduced or compressed, by the same checks.
++pub(crate) fn load_pixels(data: &Arc<Vec<u8>>, fx: PicFx) -> Option<Embed> {
++    let budget = wordcraft_geom::MAX_DECODED_BYTES;
++    if !wordcraft_geom::picture::probe(data).is_ok_and(|p| p.fits(budget)) {
++        return None;
++    }
++    let fmt = wordcraft_geom::picture::guess_format(data)?;
++    let dec = wordcraft_geom::picture::decode_for_drawing(data, budget, MAX_IMAGE_SIDE).ok()?;
++    let plain = !fx.changes_pixels() && matches!(dec.color(), image::ColorType::L8 | image::ColorType::Rgb8);
++    let jpeg = (plain && fmt == image::ImageFormat::Jpeg).then(|| data.clone());
++    let mut px = dec.into_rgba8();
++    fx.apply_rgba(&mut px);
++    Some(Embed { pixels: px.into(), jpeg })
++}
++
+ /// [`load_image`] with an explicit RGBA byte budget (a small one in tests).
+ pub(crate) fn load_image_within(data: &Arc<Vec<u8>>, fx: PicFx, budget: u64) -> Option<Image> {
+     let fmt = wordcraft_geom::picture::guess_format(data)?;
+diff --git a/crates/pdf/src/pictures.rs b/crates/pdf/src/pictures.rs
+new file mode 100644
+index 0000000..7418e56
+--- /dev/null
++++ b/crates/pdf/src/pictures.rs
+@@ -0,0 +1,217 @@
++//! How pictures go into the PDF: kept as they are, or reduced to the resolution they need at the size they appear,
++//! and the compression they get.
++
++use super::picture::Embed;
++use super::{Arc, Image};
++use image::codecs::jpeg::JpegEncoder;
++use image::{DynamicImage, ExtendedColorType, RgbaImage, imageops};
++
++/// What a picture is compressed with.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub enum Compression {
++    /// As the picture was: a JPEG stays one, anything else loses nothing.
++    #[default]
++    Keep,
++    /// JPEG for photographs, no loss for drawings and transparent pictures.
++    Auto,
++    Jpeg,
++    /// Without loss.
++    Zip,
++}
++
++/// What export does to the document's pictures. The default leaves them alone.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct Pictures {
++    /// Reduce a picture shown at more than the second number of pixels an inch to the first.
++    pub reduce: Option<(u16, u16)>,
++    pub compression: Compression,
++    /// JPEG quality, 1 to 100.
++    pub quality: u8,
++}
++
++impl Default for Pictures {
++    fn default() -> Self {
++        Pictures { reduce: None, compression: Compression::Keep, quality: 92 }
++    }
++}
++
++/// Lines in black and white need more dots than a photograph to look sharp.
++const MONO_FINE: u16 = 1200;
++const MONO_COARSE: u16 = 300;
++
++impl Pictures {
++    /// Whether every picture goes in as it is.
++    pub(crate) fn untouched(&self) -> bool {
++        self.reduce.is_none() && self.compression == Compression::Keep
++    }
++
++    /// The size a picture of `w` × `h` pixels shown `across` × `down` points is reduced to, if it is.
++    fn reduced(&self, (w, h): (u32, u32), (across, down): (f32, f32), mono: bool) -> Option<(u32, u32)> {
++        let (ppi, above) = self.reduce?;
++        if !(across >= 1.0 && down >= 1.0) {
++            return None;
++        }
++        let (ppi, above) = if mono {
++            let ppi = ppi.max(if ppi < MONO_COARSE { MONO_COARSE } else { MONO_FINE });
++            (ppi, ppi.saturating_add(ppi / 2))
++        } else {
++            (ppi, above.max(ppi))
++        };
++        let shown = |px: u32, points: f32| px as f32 * 72.0 / points;
++        // The coarser direction decides, so a stretched picture loses no detail it shows.
++        let now = shown(w, across).min(shown(h, down));
++        if now <= f32::from(above) {
++            return None;
++        }
++        let k = f32::from(ppi) / now;
++        let to = |px: u32| ((px as f32 * k).round() as u32).clamp(1, px);
++        let size = (to(w), to(h));
++        (size != (w, h)).then_some(size)
++    }
++
++    /// The picture `embed` holds as these choices want it, shown `size` points.
++    pub(crate) fn apply(&self, embed: Embed, size: (f32, f32)) -> Option<Image> {
++        let was_jpeg = embed.jpeg.is_some();
++        let px = embed.pixels.to_rgba8();
++        let look = Look::of(&px);
++        let smaller = self.reduced(px.dimensions(), size, look.mono);
++        let jpeg = !look.clear
++            && match self.compression {
++                Compression::Keep => was_jpeg,
++                Compression::Auto => was_jpeg || (look.photo && !look.mono),
++                Compression::Jpeg => true,
++                Compression::Zip => false,
++            };
++        // Nothing to do: the file's own bytes, which a second JPEG pass would only harm.
++        if smaller.is_none()
++            && let Some(bytes) = &embed.jpeg
++            && self.compression == Compression::Keep
++        {
++            return Image::from_jpeg(bytes.clone().into(), true).ok();
++        }
++        let px = match smaller {
++            Some((w, h)) => resize(px, w, h, look.clear),
++            None => px,
++        };
++        if jpeg {
++            let made = encode(&px, look.grey, self.quality)?;
++            // A picture that was already compressed harder than asked goes in as it is.
++            if let Some(own) = embed.jpeg.filter(|own| smaller.is_none() && own.len() <= made.len()) {
++                return Image::from_jpeg(own.into(), true).ok();
++            }
++            return Image::from_jpeg(Arc::new(made).into(), true).ok();
++        }
++        let (w, h) = px.dimensions();
++        Some(Image::from_rgba8(px.into_raw(), w, h))
++    }
++}
++
++/// What kind of picture it is, from its pixels.
++struct Look {
++    /// Some of it is see-through, which JPEG can't hold.
++    clear: bool,
++    grey: bool,
++    /// Black and white only.
++    mono: bool,
++    /// Many colours, as a photograph has; a drawing or a screenshot of text has few.
++    photo: bool,
++}
++
++/// How many different colours a drawing has at most, and about how many pixels are looked at for them.
++const DRAWING_COLOURS: usize = 512;
++const SAMPLE: usize = 40_000;
++
++impl Look {
++    fn of(px: &RgbaImage) -> Look {
++        let (mut clear, mut grey, mut mono) = (false, true, true);
++        for p in px.pixels() {
++            let [r, g, b, a] = p.0;
++            clear |= a != 255;
++            grey &= r == g && g == b;
++            mono &= r == g && g == b && (r == 0 || r == 255);
++        }
++        let count = (px.width() as usize).saturating_mul(px.height() as usize);
++        // An odd step, so that the sample doesn't run down the columns of an even-sized picture.
++        let step = (count / SAMPLE) | 1;
++        let mut seen = std::collections::HashSet::new();
++        let photo = px.pixels().step_by(step).any(|p| {
++            seen.insert(p.0);
++            seen.len() > DRAWING_COLOURS
++        });
++        // A grey photograph has 256 shades at most.
++        Look { clear, grey, mono, photo: photo || (grey && seen.len() > 128) }
++    }
++}
++
++fn resize(mut px: RgbaImage, w: u32, h: u32, clear: bool) -> RgbaImage {
++    if !clear {
++        return imageops::resize(&px, w, h, imageops::FilterType::CatmullRom);
++    }
++    // The colour of a see-through pixel must not bleed into its neighbours.
++    for p in px.pixels_mut() {
++        let a = u16::from(p.0[3]);
++        for c in p.0.iter_mut().take(3) {
++            *c = ((u16::from(*c) * a + 127) / 255) as u8;
++        }
++    }
++    let mut out = imageops::resize(&px, w, h, imageops::FilterType::Triangle);
++    for p in out.pixels_mut() {
++        let a = u16::from(p.0[3]);
++        for c in p.0.iter_mut().take(3) {
++            *c = (u16::from(*c) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
++        }
++    }
++    out
++}
++
++fn encode(px: &RgbaImage, grey: bool, quality: u8) -> Option<Vec<u8>> {
++    let (w, h) = px.dimensions();
++    let mut out = Vec::new();
++    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
++    if grey {
++        let px: Vec<u8> = px.pixels().map(|p| p.0[0]).collect();
++        encoder.encode(&px, w, h, ExtendedColorType::L8).ok()?;
++    } else {
++        let px = DynamicImage::ImageRgba8(px.clone()).into_rgb8();
++        encoder.encode(px.as_raw(), w, h, ExtendedColorType::Rgb8).ok()?;
++    }
++    Some(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const STANDARD: Pictures = Pictures { reduce: Some((150, 225)), compression: Compression::Auto, quality: 65 };
++
++    #[test]
++    fn pictures_are_reduced_only_above_the_limit() {
++        // 2 inches across.
++        let at = |w: u32| STANDARD.reduced((w, w / 2), (144.0, 72.0), false);
++        assert_eq!(at(400), None, "200 pixels an inch is under the limit");
++        assert_eq!(at(1200), Some((300, 150)));
++        assert_eq!(STANDARD.reduced((1200, 600), (144.0, 72.0), true), Some((600, 300)), "line art keeps 300");
++        assert_eq!(STANDARD.reduced((1200, 600), (0.0, f32::NAN), false), None);
++        assert_eq!(Pictures::default().reduced((9000, 9000), (72.0, 72.0), false), None);
++    }
++
++    #[test]
++    fn photographs_and_drawings_are_told_apart() {
++        let photo = RgbaImage::from_fn(64, 64, |x, y| image::Rgba([(x * 4) as u8, (y * 4) as u8, (x * y % 251) as u8, 255]));
++        let look = Look::of(&photo);
++        assert!(look.photo && !look.clear && !look.grey && !look.mono);
++        let drawing = RgbaImage::from_fn(64, 64, |x, _| if x < 32 { image::Rgba([200, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 0]) });
++        let look = Look::of(&drawing);
++        assert!(!look.photo && look.clear);
++        let lines = RgbaImage::from_fn(64, 64, |x, _| if x % 2 == 0 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
++        assert!(Look::of(&lines).mono);
++    }
++
++    #[test]
++    fn a_see_through_edge_keeps_its_colour() {
++        let px = RgbaImage::from_fn(8, 8, |x, _| if x < 3 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 0, 0]) });
++        for p in resize(px, 4, 4, true).pixels().filter(|p| p.0[3] > 8) {
++            assert!(p.0[0] > 240, "{p:?}");
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index dd92803..8c70cbe 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -630,6 +630,7 @@ impl WordApp {
+                 | "file.saveTemplate"
+                 | "file.exportPdf"
+                 | "file.exportPng"
++                | "outline.exportSection"
+                 | "file.printPdf"
+                 | "file.print"
+                 | "file.printMarkup"
+@@ -725,7 +726,7 @@ impl WordApp {
+                 "saveAs" => {
+                     self.save_as_dialog();
+                 }
+-                "exportPdf" => self.export_dialog("pdf"),
++                "exportPdf" => self.export_pdf(),
+                 "exportPng" => self.export_dialog("png"),
+                 "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
+                 "insertPicture" => self.pick_picture(),
+@@ -1676,6 +1677,7 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
+             | "file.open"
+             | "file.exportPdf"
+             | "file.exportPng"
++            | "outline.exportSection"
+             | "file.print"
+             | "file.printPdf"
+             | "file.share"
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index dbd15a6..69d15ce 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -38,6 +38,8 @@ pub(crate) struct ChromeOpen {
+     pub(crate) split: crate::canvas::split::Split,
+     /// Review › Reviewing Pane.
+     pub(crate) reviewing: crate::panes::Reviewing,
++    /// The task panes, by when each last came to the front of its edge.
++    pub(crate) recent_panes: crate::panes::Recent,
+     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 7801311..8eeec46 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -25,6 +25,7 @@ pub(crate) mod merge_dialogs;
+ mod page_setup;
+ mod paragraph;
+ mod paste_special;
++mod pdf_export;
+ mod phonetic;
+ pub(crate) mod prompts;
+ mod search_commands;
+@@ -76,6 +77,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
+         "link" => link::open(app, name, params, parent),
+         "bookmark" | "icons" => bookmarks::open(app, name, params, parent),
+         "pasteSpecial" => paste_special::open(app, name, params, parent),
++        "pdfOptions" => pdf_export::open(app, name, params, parent),
+         "renameDocument" | "insertTable" | "watermark" | "fieldCode" | "editFieldCode" | "tableCellMargins" => {
+             simple_forms::open(app, name, params, parent)
+         }
+diff --git a/crates/ui-egui/src/dialogs/pdf_export.rs b/crates/ui-egui/src/dialogs/pdf_export.rs
+new file mode 100644
+index 0000000..f90ece1
+--- /dev/null
++++ b/crates/ui-egui/src/dialogs/pdf_export.rs
+@@ -0,0 +1,292 @@
++//! PDF Options: what File › Export › PDF and a heading's Export Section as PDF write, before asking
++//! where to save it. The choices are kept for the next PDF; a password never is.
++
++use craft::theme::variant::Tone;
++use craft::ui::choice::Checkbox;
++use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
++use craft::ui::dialog::DialogId;
++use craft::ui::display::{Shade, Text};
++use craft::ui::layout_components::{Row, Stack};
++use craft::ui::patterns::form_dialogs::FormCx;
++use craft::ui::pickers::Select;
++use craft::ui::runtime::env::Label;
++use craft::ui::sections::GroupBox;
++use craft::ui::text::{NumberField, StepArrows, TextField};
++use egui::Ui;
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use wordcraft_engine::io::{PdfChoices, PictureCompression, PictureQuality};
++
++use super::host::{Asks, Filed, WordForm, labelled, open_form};
++use crate::WordApp;
++
++/// The ready-made settings: key and name. Anything else is `custom`.
++const PRESETS: [(&str, &str); 4] =
++    [("original", "Original pictures"), ("standard", "Standard"), ("smallest", "Smallest file size"), ("print", "High quality print")];
++const COMPRESSIONS: [(PictureCompression, &str); 4] = [
++    (PictureCompression::Keep, "Keep as they are"),
++    (PictureCompression::Auto, "Automatic"),
++    (PictureCompression::Jpeg, "JPEG"),
++    (PictureCompression::Zip, "ZIP (no loss)"),
++];
++const QUALITIES: [(PictureQuality, &str); 5] = [
++    (PictureQuality::Minimum, "Minimum"),
++    (PictureQuality::Low, "Low"),
++    (PictureQuality::Medium, "Medium"),
++    (PictureQuality::High, "High"),
++    (PictureQuality::Maximum, "Maximum"),
++];
++/// The pixels an inch a picture can be reduced to.
++const PPI: std::ops::RangeInclusive<f64> = 36.0..=1200.0;
++
++/// `choices` with the ready-made setting `key`: pictures and file structure only.
++fn preset(key: &str, choices: &PdfChoices) -> PdfChoices {
++    let (reduce, ppi, above, compression, quality, fast_web_view, compact) = match key {
++        "original" => (false, 150, 225, PictureCompression::Keep, PictureQuality::Maximum, false, false),
++        "standard" => (true, 150, 225, PictureCompression::Auto, PictureQuality::Medium, true, false),
++        "smallest" => (true, 100, 150, PictureCompression::Auto, PictureQuality::Low, false, true),
++        "print" => (true, 300, 450, PictureCompression::Auto, PictureQuality::Maximum, false, false),
++        _ => return choices.clone(),
++    };
++    PdfChoices { reduce, ppi, above, compression, quality, fast_web_view, compact, ..choices.clone() }
++}
++
++/// The ready-made setting `choices` are, else `custom`.
++fn preset_of(choices: &PdfChoices) -> &'static str {
++    PRESETS.iter().map(|(key, _)| *key).find(|key| preset(key, choices) == *choices).unwrap_or("custom")
++}
++
++/// PDF Options' fields.
++#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub(crate) struct PdfForm {
++    pub(crate) choices: PdfChoices,
++    pub(crate) markup: bool,
++    /// The heading whose section is exported (its body paragraph index); `None`: the document.
++    pub(crate) block: Option<usize>,
++    #[serde(skip)]
++    pub(crate) password: String,
++    #[serde(skip)]
++    pub(crate) confirm: String,
++}
++
++/// Opens PDF Options on the choices the last PDF was made with. `params`: `{"block"?: n}`.
++pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
++    if name != "pdfOptions" {
++        return None;
++    }
++    let form = PdfForm {
++        // The pages were the last document's.
++        choices: PdfChoices { pages: String::new(), ..app.ui.pdf_export.clone() },
++        markup: app.session.prefs.print_markup,
++        block: params.get("block").and_then(Value::as_u64).and_then(|b| usize::try_from(b).ok()),
++        ..PdfForm::default()
++    };
++    Some(open_form(app, parent, form))
++}
++
++fn flag(ui: &mut Ui, id: &'static str, label: &str, value: &mut bool, enabled: bool) {
++    Checkbox::new(Bind::bound(value)).label(Label::from(label.to_owned())).id_salt(id).enabled(enabled).show(ui);
++}
++
++/// A whole number with arrows, `unit` after it.
++fn number(ui: &mut Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, unit: Option<&'static str>, enabled: bool) -> Option<f64> {
++    let (low, high) = (*range.start(), *range.end());
++    let out = labelled(ui, label.to_owned(), |name, ui| {
++        let mut field = NumberField::new(name, Bind::given(Some(value))).step_arrows(StepArrows::Trailing).range(low..=high).enabled(enabled);
++        if let Some(unit) = unit {
++            field = field.unit(unit);
++        }
++        field.show(ui)
++    })?;
++    out.value().copied().flatten().map(|n| n.round().clamp(low, high))
++}
++
++fn choose<T: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static>(
++    ui: &mut Ui,
++    label: &str,
++    value: &mut T,
++    options: &[(T, &'static str)],
++    enabled: bool,
++) where
++    for<'a> Select<'a, T>: craft::ui::contract::Show,
++{
++    let entries: Vec<Entry<T>> = options.iter().map(|(v, l)| Entry::new(v.clone(), tl!(l).to_string())).collect();
++    labelled(ui, label.to_owned(), |name, ui| {
++        Select::new(name, Bind::bound(&mut *value), &entries).enabled(enabled).show(ui);
++    });
++}
++
++fn note(ui: &mut Ui, text: &str) {
++    Text::new(Label::from(text.to_owned())).shade(Shade::Muted).show(ui);
++}
++
++impl PdfForm {
++    fn pictures(&mut self, ui: &mut Ui) {
++        let c = &mut self.choices;
++        flag(ui, "pdf_reduce", tl!("Reduce the resolution of large pictures"), &mut c.reduce, true);
++        if let Some(n) = number(ui, tl!("Reduce to:"), f64::from(c.ppi), PPI, Some("ppi"), c.reduce) {
++            c.ppi = n as u16;
++        }
++        if let Some(n) = number(ui, tl!("When above:"), f64::from(c.above), PPI, Some("ppi"), c.reduce) {
++            c.above = n as u16;
++        }
++        choose(ui, tl!("Compression:"), &mut c.compression, &COMPRESSIONS, true);
++        let jpeg = matches!(c.compression, PictureCompression::Auto | PictureCompression::Jpeg);
++        choose(ui, tl!("JPEG quality:"), &mut c.quality, &QUALITIES, jpeg);
++    }
++
++    fn contents(&mut self, ui: &mut Ui) {
++        let c = &mut self.choices;
++        flag(ui, "pdf_bookmarks", tl!("Create bookmarks from headings"), &mut c.bookmarks, true);
++        if let Some(n) = number(ui, tl!("Heading levels:"), f64::from(c.bookmark_levels), 1.0..=9.0, None, c.bookmarks) {
++            c.bookmark_levels = n as u8;
++        }
++        flag(ui, "pdf_show_bookmarks", tl!("Show the bookmarks when the PDF opens"), &mut c.show_bookmarks, c.bookmarks);
++        flag(ui, "pdf_links", tl!("Keep links"), &mut c.links, true);
++        flag(ui, "pdf_markup", tl!("Show comments and tracked changes"), &mut self.markup, true);
++        flag(ui, "pdf_properties", tl!("Include title, author and keywords"), &mut c.properties, true);
++        flag(ui, "pdf_tagged", tl!("Tags for screen readers"), &mut c.tagged, true);
++        flag(ui, "pdf_fast_web_view", tl!("Fast web view (opens page by page online)"), &mut c.fast_web_view, true);
++        flag(ui, "pdf_compact", tl!("Pack the file structure (smaller file)"), &mut c.compact, true);
++    }
++
++    /// Whether the passwords agree.
++    fn security(&mut self, ui: &mut Ui) -> bool {
++        labelled(ui, tl!("Password to open:").to_owned(), |name, ui| {
++            TextField::new(name, Bind::bound(&mut self.password)).masked().show(ui);
++        });
++        if self.password.is_empty() {
++            self.confirm.clear();
++            note(ui, tl!("Leave empty for no password."));
++            return true;
++        }
++        labelled(ui, tl!("Confirm password:").to_owned(), |name, ui| {
++            TextField::new(name, Bind::bound(&mut self.confirm)).masked().show(ui);
++        });
++        let same = self.password == self.confirm;
++        if !same && !self.confirm.is_empty() {
++            Text::new(tl!("The passwords are different.")).tone(Tone::Bad).show(ui);
++        }
++        same
++    }
++
++    /// What the PDF command takes beside the path.
++    fn params(&self) -> Value {
++        let mut params = json!({"options": self.choices, "markup": self.markup});
++        if let Some(o) = params.as_object_mut() {
++            if let Some(block) = self.block {
++                o.insert("block".into(), json!(block));
++            }
++            if !self.password.is_empty() {
++                o.insert("password".into(), json!(self.password));
++            }
++        }
++        params
++    }
++}
++
++impl WordForm for PdfForm {
++    fn key(&self) -> &'static str {
++        "pdfOptions"
++    }
++
++    fn title(&self) -> Label {
++        Label::from(if self.block.is_some() { tl!("Export Section as PDF").to_string() } else { tl!("PDF Options").to_string() })
++    }
++
++    fn ok_label(&self) -> Option<Label> {
++        Some(Label::from(tl!("Export…").to_string()))
++    }
++
++    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
++        let mut accepts = true;
++        Stack::new().show(ui, |ui, _| {
++            let was = preset_of(&self.choices);
++            let mut key = was.to_string();
++            let mut settings: Vec<(String, &'static str)> = PRESETS.iter().map(|(k, l)| ((*k).to_string(), *l)).collect();
++            settings.push(("custom".to_string(), "Custom"));
++            choose(ui, tl!("Setting:"), &mut key, &settings, true);
++            if key != was {
++                self.choices = preset(&key, &self.choices);
++            }
++            labelled(ui, tl!("Pages:").to_owned(), |name, ui| {
++                TextField::new(name, Bind::bound(&mut self.choices.pages)).placeholder(Label::from(tl!("All, or 1-3, 5").to_string())).show(ui);
++            });
++            Row::new().show(ui, |ui, _| {
++                Stack::new().id_salt("pdf_left").show(ui, |ui, _| {
++                    GroupBox::new(Label::from(tl!("Pictures").to_string()), None).show(ui, |ui, _| self.pictures(ui));
++                    GroupBox::new(Label::from(tl!("Security").to_string()), None).show(ui, |ui, _| accepts = self.security(ui));
++                });
++                GroupBox::new(Label::from(tl!("Contents").to_string()), None).show(ui, |ui, _| self.contents(ui));
++            });
++        });
++        accepts
++    }
++
++    /// A page range that reads as nothing is refused here, not after the file is named.
++    fn check(&self, _app: &WordApp) -> Result<(), Label> {
++        let pages = self.choices.pages.trim();
++        if pages.is_empty() {
++            return Ok(());
++        }
++        // Whether the document has those pages shows when it is written.
++        wordcraft_engine::print::parse_page_range(pages, wordcraft_engine::print::MAX_PRINT_PAGES).map(|_| ()).map_err(Label::from)
++    }
++
++    fn commands(&self) -> Vec<(String, Value)> {
++        Vec::new()
++    }
++
++    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
++        if filed == Filed::Ok && outcome.is_ok() {
++            app.ui.pdf_export = PdfChoices { pages: String::new(), ..self.choices.clone() };
++            app.pick_pdf(self.params());
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pdf_presets_read_back_and_leave_the_other_choices_alone() {
++        let mine = PdfChoices { bookmark_levels: 3, links: false, ..PdfChoices::default() };
++        assert_eq!(preset_of(&mine), "original");
++        for (key, _) in PRESETS {
++            let set = preset(key, &mine);
++            assert_eq!(preset_of(&set), key);
++            assert_eq!((set.bookmark_levels, set.links), (3, false));
++        }
++        assert_eq!(preset_of(&PdfChoices { ppi: 72, ..mine }), "custom");
++    }
++
++    #[test]
++    fn a_pdf_password_is_sent_but_never_kept() {
++        let form = PdfForm { password: "secret".into(), ..PdfForm::default() };
++        assert_eq!(form.params()["password"], "secret");
++        assert!(!serde_json::to_string(&form).unwrap().contains("secret"));
++    }
++
++    /// Export asks where to save, writes the PDF with the choices and keeps them, without the
++    /// pages or the password.
++    #[test]
++    #[cfg(not(target_arch = "wasm32"))]
++    fn pdf_options_export_writes_the_pdf_and_remembers_the_choices() {
++        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
++        assert!(crate::dialogs::open(&mut app, "pdfOptions", &Value::Null).is_some());
++        let mut form = app.dialog_host.get_mut::<super::super::host::FormHost<PdfForm>>().expect("dialog").form_mut().clone();
++        form.choices = PdfChoices { pages: "1".into(), ..preset("standard", &form.choices) };
++        assert!(form.check(&app).is_ok());
++        let bad = PdfForm { choices: PdfChoices { pages: "x".into(), ..form.choices.clone() }, ..PdfForm::default() };
++        assert!(bad.check(&app).is_err());
++        let path = std::env::temp_dir().join(format!("wordcraft-pdf-options-{}.pdf", std::process::id()));
++        let after = crate::file_dialogs::AfterPick::Pdf { params: form.params() };
++        app.finish_pick(after, Some(path.to_string_lossy().into_owned())).unwrap();
++        assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
++        let _ = std::fs::remove_file(&path);
++        form.applied(&mut app, Filed::Ok, Ok(&[]));
++        assert_eq!(app.ui.pdf_export, preset("standard", &PdfChoices::default()));
++    }
++}
+diff --git a/crates/ui-egui/src/file_dialogs.rs b/crates/ui-egui/src/file_dialogs.rs
+index dd9096d..f0ff7c1 100644
+--- a/crates/ui-egui/src/file_dialogs.rs
++++ b/crates/ui-egui/src/file_dialogs.rs
+@@ -127,6 +127,11 @@ pub(crate) enum AfterPick {
+     SaveAs { after: AfterSave, document: u64 },
+     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
+     Export { ext: String },
++    /// Write a PDF there with these PDF Options: of the document, or with `block` of that heading's
++    /// section.
++    Pdf { params: Value },
++    /// Save the section of the heading at this body paragraph index there, as a file of its own.
++    Section { document: u64, block: usize },
+     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
+     PrintPdf { settings: Value },
+     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
+@@ -312,7 +317,11 @@ impl WordApp {
+     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
+         let d = self.file_dialog.take()?;
+         self.forget_file_pick(d.pick);
+-        let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
++        let export = match &d.after {
++            AfterPick::Export { ext } => Some(ext.clone()),
++            AfterPick::Pdf { .. } => Some("pdf".to_string()),
++            _ => None,
++        };
+         let _ = self.finish_pick(d.after, None);
+         export
+     }
+@@ -550,6 +559,26 @@ impl WordApp {
+                 }
+                 r
+             }
++            AfterPick::Pdf { mut params } => {
++                let Some(path) = picked else {
++                    self.clear_export_error();
++                    return Ok(json!({"cancelled": true}));
++                };
++                params["path"] = json!(crate::print_page::export_name(&path, "pdf"));
++                let id = if params.get("block").is_some() { "outline.exportSection" } else { "file.exportPdf" };
++                let r = self.run(id, params);
++                self.say_exported(&r);
++                r
++            }
++            AfterPick::Section { document, block } => {
++                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
++                if document != self.session.document_id() {
++                    return Err(self.fail_export(tl!("The document changed before the section could be saved. Try again.").to_owned()));
++                }
++                let r = self.run("outline.exportSection", json!({"path": path, "block": block}));
++                self.say_exported(&r);
++                r
++            }
+             AfterPick::PrintPdf { settings } => {
+                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                 let mut params = settings;
+@@ -745,6 +774,59 @@ impl WordApp {
+         dir.map(|d| d.to_string_lossy().into_owned())
+     }
+ 
++    /// Say where an export went, or why it didn't.
++    fn say_exported(&mut self, r: &Result<Value, String>) {
++        match r {
++            Ok(done) => {
++                let path = done.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
++                self.export_finished(&path);
++            }
++            Err(e) => {
++                self.fail_export(e.clone());
++            }
++        }
++    }
++
++    /// File › Export › PDF: PDF Options first, then where to save it. A browser build, which
++    /// downloads the file, writes it as it is.
++    pub(crate) fn export_pdf(&mut self) {
++        if self.browser_saves() {
++            self.export_dialog("pdf");
++        } else {
++            let _ = crate::dialogs::open(self, "pdfOptions", &Value::Null);
++        }
++    }
++
++    /// Ask where to save the PDF these PDF Options make.
++    pub(crate) fn pick_pdf(&mut self, params: Value) {
++        let mut req = self.export_request("pdf");
++        if let Some(block) = params.get("block").and_then(Value::as_u64).and_then(|b| usize::try_from(b).ok()) {
++            req = req.file_name(format!("{}.pdf", self.section_stem(block)));
++        }
++        let _ = self.ask_file(req, AfterPick::Pdf { params });
++    }
++
++    /// A heading's Save Section As: ask where to save it, as a Word document unless another type
++    /// is picked.
++    pub(crate) fn save_section_dialog(&mut self, block: usize) {
++        let req = self.export_request("docx").file_name(format!("{}.docx", self.section_stem(block)));
++        let req = ["odt", "rtf"].iter().fold(req, |req, want| match crate::print_page::EXPORT_FORMATS.iter().find(|(_, e)| e == want) {
++            Some((label, ext)) => req.filter(tl!(label), &[*ext]),
++            None => req,
++        });
++        let _ = self.ask_file(req, AfterPick::Section { document: self.session.document_id(), block });
++    }
++
++    /// A file name for the section of the heading at `block`: the heading's text, without what a
++    /// file name can't hold.
++    fn section_stem(&self, block: usize) -> String {
++        let text = self.session.doc.body.get(block).and_then(|b| b.as_para()).map(|p| p.plain_text()).unwrap_or_default();
++        let clean: String = text.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { ' ' } else { c }).collect();
++        let stem: String = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
++        let stem = stem.trim_matches([' ', '.']);
++        if stem.is_empty() { self.title_stem() } else { stem.to_string() }
++    }
++
+     /// File › Export: save a copy in this format through the host's file service.
+     pub(crate) fn export_dialog(&mut self, ext: &str) {
+         let after = AfterPick::Export { ext: ext.to_string() };
+diff --git a/crates/ui-egui/src/icons/commands.rs b/crates/ui-egui/src/icons/commands.rs
+index 4202942..023c054 100644
+--- a/crates/ui-egui/src/icons/commands.rs
++++ b/crates/ui-egui/src/icons/commands.rs
+@@ -59,6 +59,7 @@ pub(super) const ICONS: &[(&str, &str)] = &[
+     ("format.growFont1", "grow"),
+     ("format.shrinkFont1", "shrink"),
+     ("format.changeCase", "case"),
++    ("format.titleLastWord", "case"),
+     ("format.resetChar", "clear"),
+     ("format.spacing", "scale_horizontal"),
+     ("format.scale", "scaling"),
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index 84d8fd1..4f24066 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -256,6 +256,7 @@ impl<'a> OptionsModel<'a> {
+                 ("general.darkPage", Bool(view.dark_mode)),
+                 ("general.showCommunity", Bool(ui.show_discord)),
+                 ("general.showShare", Bool(ui.show_share)),
++                ("general.paneTabs", Bool(ui.pane_tabs)),
+                 ("general.ribbonHover", Bool(ui.ribbon_hover)),
+                 ("general.ribbonHoverDelay", Int(i64::from(ui.ribbon_hover_delay))),
+                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
+@@ -275,6 +276,7 @@ impl<'a> OptionsModel<'a> {
+                 ("display.updateFieldsBeforePrint", Bool(ui.update_fields_before_print)),
+             ],
+             "proofing" => vec![
++                ("proofing.titleLastWord", Bool(prefs.title_last_word)),
+                 ("proofing.ignoreUppercase", Bool(prefs.ignore_uppercase)),
+                 ("proofing.ignoreNumbers", Bool(prefs.ignore_numbers)),
+                 ("proofing.ignoreInternet", Bool(prefs.ignore_internet)),
+@@ -359,6 +361,8 @@ impl PreferencesModel for OptionsModel<'_> {
+                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
+                         b("general.showCommunity", tl!("Show the community button in the title bar"), app.ui.show_discord),
+                         b("general.showShare", tl!("Show the Share button beside the ribbon tabs"), app.ui.show_share),
++                        b("general.paneTabs", tl!("Show side panels on the same side as tabs"), app.ui.pane_tabs)
++                            .help(tl!("Comments, the Reviewing Pane, Styles and the others then share one column. Turn it off to have them side by side.")),
+                         b("general.ribbonHover", tl!("Show the collapsed ribbon when the pointer rests on a tab"), app.ui.ribbon_hover)
+                             .help(tl!("Collapse the ribbon with Ctrl+F1 or by double-clicking a tab. It goes away again when the pointer leaves it.")),
+                         RowSpec::new(
+@@ -442,6 +446,10 @@ impl PreferencesModel for OptionsModel<'_> {
+             tl!("Proofing"),
+             vec![
+                 GroupSpec::new(Some(tl!("AutoCorrect")), vec![custom("proofing.autoCorrect", tl!("AutoCorrect Options"))]),
++                GroupSpec::new(
++                    Some(tl!("Change Case")),
++                    vec![b("proofing.titleLastWord", tl!("Proper Title Case always capitalizes the last word"), prefs.title_last_word)],
++                ),
+                 GroupSpec::new(
+                     Some(tl!("Spelling")),
+                     vec![
+@@ -681,6 +689,7 @@ impl PreferencesModel for OptionsModel<'_> {
+             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
+             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
+             ("general.showShare", Bool(v)) => self.app.ui.show_share = v,
++            ("general.paneTabs", Bool(v)) => self.app.ui.pane_tabs = v,
+             ("general.ribbonHover", Bool(v)) => self.app.ui.ribbon_hover = v,
+             ("general.ribbonHoverDelay", Int(n)) => self.app.ui.ribbon_hover_delay = n.clamp(0, 3000) as u32,
+             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
+@@ -705,6 +714,7 @@ impl PreferencesModel for OptionsModel<'_> {
+             ("display.statusCount", Choice(c)) => self.run("ui.statusCount", json!({"value": c})),
+             ("display.printBackgrounds", Bool(v)) => self.app.ui.print_backgrounds = v,
+             ("display.updateFieldsBeforePrint", Bool(v)) => self.app.ui.update_fields_before_print = v,
++            ("proofing.titleLastWord", Bool(v)) => self.run("format.titleLastWord", json!({"value": v})),
+             ("proofing.ignoreUppercase", Bool(v)) => self.options(json!({"ignoreUppercase": v})),
+             ("proofing.ignoreNumbers", Bool(v)) => self.options(json!({"ignoreNumbers": v})),
+             ("proofing.ignoreInternet", Bool(v)) => self.options(json!({"ignoreInternet": v})),
+diff --git a/crates/ui-egui/src/panes.rs b/crates/ui-egui/src/panes.rs
+index 0d4c5ab..a405808 100644
+--- a/crates/ui-egui/src/panes.rs
++++ b/crates/ui-egui/src/panes.rs
+@@ -20,6 +20,7 @@ mod nav_find;
+ mod reviewing;
+ mod side;
+ mod state;
++mod tabs;
+ 
+ use comments::comments;
+ pub(crate) use comments::{
+@@ -43,6 +44,7 @@ pub(crate) use state::float_rect;
+ use state::pane_state;
+ pub use state::{SavedDock, SavedPane, open};
+ pub(crate) use state::{lenient_order, lenient_places};
++pub(crate) use tabs::Recent;
+ 
+ /// The task panes, in their default order: each edge's first pane is outermost.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -95,7 +97,8 @@ impl Pane {
+             Self::RestrictEditing => (PaneEdge::End, 270.0),
+             Self::Proofing => (PaneEdge::End, 400.0),
+             Self::Comments => (PaneEdge::End, 290.0),
+-            Self::Reviewing => (PaneEdge::Start, 300.0),
++            // Beside the comments, whose edge it shares as a tab.
++            Self::Reviewing => (PaneEdge::End, 300.0),
+         }
+     }
+ 
+@@ -169,7 +172,7 @@ impl Pane {
+     }
+ }
+ 
+-/// Draws the body of `pane`. The pane area scrolls it, so no body brings a scroll area of its own.
++/// Draws the body of `pane`. The pane area (or the tabs of its edge) scrolls it, so no body brings a scroll area of its own.
+ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
+     crate::touch_scroll::area(ui, ui.clip_rect());
+     match pane {
+@@ -190,16 +193,22 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
+ 
+ impl PaneContent<Pane> for Content<'_, '_> {
+     fn spec(&self, pane: &Pane) -> PaneSpec {
+-        pane.spec(&self.size)
++        let mut spec = pane.spec(&self.size);
++        // The tabs stay while the pane under them scrolls.
++        spec.collection_body = tabs::group_of(&self.tabs, *pane).is_some();
++        spec
+     }
+ 
+     fn state(&self, pane: &Pane) -> Option<PaneState> {
+-        Some(state::pane_state(&self.app.borrow(), *pane, self.rtl))
++        Some(tabs::shared_state(&self.app.borrow(), *pane, &self.tabs, self.rtl))
+     }
+ 
+     fn body(&mut self, pane: &Pane, ui: &mut Ui, _cx: &mut craft::ui::contract::BodyCx<'_>) {
+         let mut app = self.app.borrow_mut();
+-        pane_body(&mut app, ui, *pane);
++        match tabs::group_of(&self.tabs, *pane) {
++            Some(group) => tabs::body(&mut app, ui, *pane, group),
++            None => pane_body(&mut app, ui, *pane),
++        }
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/panes/host.rs b/crates/ui-egui/src/panes/host.rs
+index b609106..6715745 100644
+--- a/crates/ui-egui/src/panes/host.rs
++++ b/crates/ui-egui/src/panes/host.rs
+@@ -7,7 +7,7 @@ use craft::ui::runtime::env::Env;
+ use egui::Ui;
+ use serde_json::{Value, json};
+ 
+-use super::state::{SavedDock, move_before, open, pane_state, rect_to, saved_dock};
++use super::state::{SavedDock, move_before, pane_state, rect_to, saved_dock};
+ use super::{Pane, WordApp};
+ 
+ /// The pane bodies' view of the app. The pane area runs the bodies and the document centre one after the other
+@@ -18,6 +18,8 @@ pub(super) struct Content<'a, 'b> {
+     pub(super) rtl: bool,
+     /// The theme's sizes, from which each pane's least width and first float size come.
+     pub(super) size: SizeTokens,
++    /// The panes that share an edge as tabs, by the one in front.
++    pub(super) tabs: Vec<(Pane, super::tabs::Group)>,
+ }
+ 
+ /// Draw the open panes around the document and run `centre` in what they leave. Call in place of the document's
+@@ -27,16 +29,30 @@ pub fn show(app: &mut WordApp, ui: &mut Ui, mut centre: impl FnMut(&mut Ui, &mut
+         let env = Env::of(ui);
+         (env.direction.is_rtl(), env.tokens.size)
+     };
+-    let open = open(app);
++    let (open, tabs) = super::tabs::arrange(app, rtl);
++    let shared = tabs.clone();
+     let requests = {
+         let cell = RefCell::new(&mut *app);
+-        let mut content = Content { app: &cell, rtl, size };
++        let mut content = Content { app: &cell, rtl, size, tabs };
+         PaneArea::new(tl!("Task Panes").to_owned(), &open, &mut content)
+             .policy(SidePolicy::Columns)
+             .show(ui, |ui, cx| centre(ui, cx, &mut cell.borrow_mut()))
+             .requests
+     };
+     for request in requests {
++        // The panes of an edge share its width.
++        if let PaneRequest::Resize(pane, width) = &request
++            && let Some(group) = super::tabs::group_of(&shared, *pane)
++        {
++            for pane in group {
++                apply(app, PaneRequest::Resize(*pane, *width), rtl);
++            }
++            continue;
++        }
++        // A pane put on another edge shows there.
++        if let PaneRequest::Place(pane, _) = &request {
++            app.chrome.recent_panes.raise(*pane);
++        }
+         apply(app, request, rtl);
+     }
+ }
+diff --git a/crates/ui-egui/src/panes/nav.rs b/crates/ui-egui/src/panes/nav.rs
+index 975e788..d77c5ca 100644
+--- a/crates/ui-egui/src/panes/nav.rs
++++ b/crates/ui-egui/src/panes/nav.rs
+@@ -1,7 +1,7 @@
+ use std::borrow::Cow;
+ 
+ use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
+-use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
++use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection};
+ use craft::ui::display::Text;
+ use craft::ui::list::{List, ListRow, RowEvent};
+ use craft::ui::primitives::Span;
+@@ -25,7 +25,7 @@ const TABS: [(&str, &str); 3] = [("headings", "Headings"), ("pages", "Pages"), (
+ type Place = (usize, String);
+ 
+ /// A slice of rows as a collection source: the key of a row is its place.
+-fn places(rows: &[Place]) -> impl ItemSource<usize> + '_ {
++pub(super) fn places(rows: &[Place]) -> impl ItemSource<usize> + '_ {
+     keyed(rows, |row: &Place| row.0).with_text(|row: &Place| Cow::Borrowed(row.1.as_str()))
+ }
+ 
+@@ -251,6 +251,8 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         .natural_height(true)
+         .tree(true)
+         .select(SelectMode::Single)
++        .row_menu()
++        .primary_picks(true)
+         .reorder(ReorderRule::new())
+         .drag_scope(DragScope::Grabbed)
+         .can_drag(|key| items.get(*key).is_some_and(|(p, ..)| body_block(p).is_some()))
+@@ -261,9 +263,11 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+             let row = ListRow::new(text.clone()).depth(usize::from(*level));
+             if outline.has_children.get(*key).copied().unwrap_or(false) { row.group(outline.open.get(*key).copied().unwrap_or(true)) } else { row }
+         });
++    let response = out.response.clone();
+     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
+     let mut go = None;
+     let mut reorder = None;
++    let mut asked = None;
+     for event in &out.events {
+         if let CollectionEvent::Open(change) = event {
+             let targets = if change.all { groups.clone() } else { vec![change.key] };
+@@ -275,6 +279,8 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+                     let _ = app.ui.nav_collapsed.insert(path.clone());
+                 }
+             }
++        } else if let CollectionEvent::ContextMenu(request) = event {
++            asked = Some(request.key);
+         } else if let CollectionEvent::Reorder(edit) = event {
+             if let Some(mv) = edit.value() {
+                 reorder = resolve_heading_reorder(&items, &outline.shown, mv);
+@@ -296,7 +302,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+             app.canvas.nav_to_caret = true;
+             app.canvas.scroll_to_caret = false;
+         }
+-    } else if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
++    } else if let Some((path, ..)) = go.filter(|_| asked.is_none()).and_then(|i| items.get(i)) {
+         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
+         // Align the chosen heading's page immediately against this pane, rather
+         // than the indeterminate minimum movement from scroll_to_rect.
+@@ -304,6 +310,80 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         app.canvas.scroll_to_caret = false;
+         app.canvas.focus_page(ctx);
+     }
++    heading_menu(app, ui, &response, asked, &items, &groups);
++}
++
++/// The menu of a heading: what it does with the heading and everything under it. A heading inside a
++/// table has only Expand All and Collapse All.
++fn heading_menu(app: &mut WordApp, ui: &mut Ui, opener: &egui::Response, asked: Option<usize>, items: &[(Path, u8, String)], groups: &[usize]) {
++    let menu_id = app.window_id("nav_heading_menu");
++    let level = |row: usize| items.get(row).map_or(0, |(_, level, _)| *level);
++    let entries = |row: usize| {
++        let body = items.get(row).is_some_and(|(p, ..)| body_block(p).is_some());
++        let entry = |key: &str, label: &str, on: bool| Entry::new(key.to_owned(), label.to_owned()).enabled(on);
++        let mut all = Vec::new();
++        if body {
++            all.extend([
++                entry("promote", tl!("Promote"), level(row) > 0),
++                entry("demote", tl!("Demote"), level(row) < 8),
++                entry("select", tl!("Select Heading and Content"), true),
++                entry("save", tl!("Save Section As…"), true),
++                entry("pdf", tl!("Export Section as PDF…"), true),
++                entry("delete", tl!("Delete Section"), true),
++            ]);
++        }
++        all.extend([entry("expandAll", tl!("Expand All"), !groups.is_empty()), entry("collapseAll", tl!("Collapse All"), !groups.is_empty())]);
++        all
++    };
++    let Some((row, picked)) = super::side::row_menu(ui, tl!("Heading"), opener, asked, menu_id, entries) else { return };
++    match picked.as_str() {
++        "expandAll" => return app.ui.nav_collapsed.clear(),
++        "collapseAll" => {
++            app.ui.nav_collapsed = groups.iter().filter_map(|i| items.get(*i)).map(|(p, ..)| p.clone()).collect();
++            return;
++        }
++        _ => {}
++    }
++    let Some(block) = items.get(row).and_then(|(p, ..)| body_block(p)) else { return };
++    let id = match picked.as_str() {
++        "save" => return app.save_section_dialog(block),
++        "pdf" => {
++            let _ = crate::dialogs::open(app, "pdfOptions", &json!({"block": block}));
++            return;
++        }
++        "promote" => "outline.promoteSection",
++        "demote" => "outline.demoteSection",
++        "select" => "outline.selectSection",
++        "delete" => "outline.deleteSection",
++        _ => return,
++    };
++    let (before, start) = (app.session.doc.body.len(), block);
++    match app.run(id, json!({"block": block})) {
++        Ok(_) => {
++            // Folded headings after the deleted section stay folded at their new places.
++            let gone = before.saturating_sub(app.session.doc.body.len());
++            if gone > 0 {
++                let kept = app.ui.nav_collapsed.iter().filter_map(|p| path_after_delete(p, start, gone));
++                app.ui.nav_collapsed = kept.collect();
++            }
++            if matches!(picked.as_str(), "select" | "delete") {
++                app.canvas.nav_to_caret = true;
++                app.canvas.scroll_to_caret = false;
++                app.canvas.focus_page(ui.ctx());
++            }
++        }
++        Err(error) => app.status(error),
++    }
++}
++
++/// Where `path` is once `n` blocks from `start` on are gone; `None` when it was one of them.
++pub(super) fn path_after_delete(path: &Path, start: usize, n: usize) -> Option<Path> {
++    let i = *path.0.first()? as usize;
++    let mut out = path.clone();
++    if i >= start {
++        *out.0.first_mut()? = u32::try_from(i.checked_sub(n).filter(|to| *to >= start)?).ok()?;
++    }
++    Some(out)
+ }
+ 
+ /// Top-level body block index of `path`, or `None` for headings nested inside tables.
+diff --git a/crates/ui-egui/src/panes/side.rs b/crates/ui-egui/src/panes/side.rs
+index 7e69d42..78a2b58 100644
+--- a/crates/ui-egui/src/panes/side.rs
++++ b/crates/ui-egui/src/panes/side.rs
+@@ -49,7 +49,7 @@ pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
+ 
+ /// The row menu of a list: opened by the row's context request, kept open across passes in `id`'s temp slot until
+ /// the menu closes. Returns the row and the value of the entry that ran.
+-fn row_menu(
++pub(super) fn row_menu(
+     ui: &mut Ui,
+     label: &str,
+     opener: &egui::Response,
+diff --git a/crates/ui-egui/src/panes/tabs.rs b/crates/ui-egui/src/panes/tabs.rs
+new file mode 100644
+index 0000000..2fbe736
+--- /dev/null
++++ b/crates/ui-egui/src/panes/tabs.rs
+@@ -0,0 +1,103 @@
++//! Task panes on one edge share it as tabs: the front one shows, under a strip that names them all.
++//! File › Options › General puts them side by side instead.
++
++use craft::behavior::SelectionChange;
++use craft::ui::contract::{CollectionEvent, Scroll, ShowCollection as _, ShowContainer as _};
++use craft::ui::layout_components::Stack;
++use craft::ui::patterns::dock::{PanePlace, PaneState};
++use craft::ui::tabs::{Tab, TabKind, TabStrip};
++use egui::Ui;
++
++use super::state::{open, pane_state};
++use super::{Pane, WordApp};
++
++/// The open panes in the order they last came to the front, the latest last.
++#[derive(Default)]
++pub(crate) struct Recent(Vec<Pane>);
++
++impl Recent {
++    /// Keep the panes still `open`; one opened since goes to the front.
++    fn follow(&mut self, open: &[Pane]) {
++        self.0.retain(|pane| open.contains(pane));
++        self.0.extend(open.iter().copied().filter(|pane| !self.0.contains(pane)).collect::<Vec<_>>());
++    }
++
++    /// Bring an open pane to the front of its edge.
++    pub(super) fn raise(&mut self, pane: Pane) {
++        if let Some(at) = self.0.iter().position(|p| *p == pane) {
++            let pane = self.0.remove(at);
++            self.0.push(pane);
++        }
++    }
++
++    fn rank(&self, pane: Pane) -> Option<usize> {
++        self.0.iter().position(|p| *p == pane)
++    }
++}
++
++/// The panes sharing an edge, in their order. Each edge shows one of them.
++pub(super) type Group = Vec<Pane>;
++
++/// The panes to draw, and the tabs of those that share their edge.
++pub(super) fn arrange(app: &mut WordApp, rtl: bool) -> (Vec<Pane>, Vec<(Pane, Group)>) {
++    let open = open(app);
++    app.chrome.recent_panes.follow(&open);
++    // What is about to take the keyboard must be in sight.
++    if app.nav_search_focus {
++        app.chrome.recent_panes.raise(Pane::Navigation);
++    }
++    if app.canvas.pending_comment_focus.is_some() {
++        app.chrome.recent_panes.raise(Pane::Comments);
++    }
++    if !app.ui.pane_tabs {
++        return (open, Vec::new());
++    }
++    let mut edges: Vec<(PanePlace, Group)> = Vec::new();
++    for pane in &open {
++        let place = pane_state(app, *pane, rtl).place;
++        match edges.iter_mut().find(|(at, _)| *at == place && place != PanePlace::Floating) {
++            Some((_, group)) => group.push(*pane),
++            None => edges.push((place, vec![*pane])),
++        }
++    }
++    let recent = &app.chrome.recent_panes;
++    let fronts: Vec<(Pane, Group)> =
++        edges.into_iter().filter_map(|(_, group)| Some((group.iter().copied().max_by_key(|pane| recent.rank(*pane))?, group))).collect();
++    (fronts.iter().map(|(front, _)| *front).collect(), fronts.into_iter().filter(|(_, group)| group.len() > 1).collect())
++}
++
++/// The tabs of `pane`'s edge, when it shares it.
++pub(super) fn group_of(tabs: &[(Pane, Group)], pane: Pane) -> Option<&Group> {
++    tabs.iter().find(|(front, _)| *front == pane).map(|(_, group)| group)
++}
++
++/// A shared edge is as wide as its widest pane, so changing tabs moves nothing.
++pub(super) fn shared_state(app: &WordApp, pane: Pane, tabs: &[(Pane, Group)], rtl: bool) -> PaneState {
++    let mut state = pane_state(app, pane, rtl);
++    if let Some(group) = group_of(tabs, pane) {
++        state.size = group.iter().filter_map(|p| pane_state(app, *p, rtl).size).reduce(f32::max).or(state.size);
++    }
++    state
++}
++
++/// The strip naming the edge's panes, which stays put, and the front one under it.
++pub(super) fn body(app: &mut WordApp, ui: &mut Ui, front: Pane, group: &Group) {
++    let labels: Vec<(usize, String)> = group.iter().enumerate().map(|(at, pane)| (at, tl!(pane.title()).to_owned())).collect();
++    let shown = group.iter().position(|pane| *pane == front).unwrap_or(0);
++    let out =
++        TabStrip::new(tl!("Task Panes").to_owned())
++            .kind(TabKind::Text)
++            .shown(shown)
++            .show_items(ui, &super::nav::places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
++    let clicked = out.response.events.iter().rev().find_map(|event| match event {
++        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
++        _ => None,
++    });
++    if let Some(pane) = out.picked.or(clicked).and_then(|at| group.get(at)) {
++        app.chrome.recent_panes.raise(*pane);
++        ui.ctx().request_repaint();
++    }
++    ui.push_id(front.key(), |ui| {
++        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| super::pane_body(app, ui, front));
++    });
++}
+diff --git a/crates/ui-egui/src/panes/tests.rs b/crates/ui-egui/src/panes/tests.rs
+index 3bd1e48..b380896 100644
+--- a/crates/ui-egui/src/panes/tests.rs
++++ b/crates/ui-egui/src/panes/tests.rs
+@@ -1437,3 +1437,78 @@ fn dragging_a_heading_with_the_pointer_moves_its_section() {
+     assert_eq!(h.state().session.sel.focus.path, wordcraft_doc::Path::top(2), "a click goes to the heading");
+     assert_eq!(text(&h), before);
+ }
++
++/// Panes on one side share it as tabs: the newest in front, a click on a tab shows its pane, closing
++/// one shows the other, and File › Options puts them side by side.
++#[test]
++#[cfg(not(target_arch = "wasm32"))]
++fn panes_on_one_side_are_tabs() {
++    use egui::accesskit::Role;
++    use egui_kittest::kittest::Queryable as _;
++    let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
++    let mut h = pane_harness(app);
++    let tabs = |h: &egui_kittest::Harness<'static, crate::WordApp>| -> Vec<String> {
++        ["Comments", "Reviewing Pane", "Navigation"]
++            .into_iter()
++            .filter(|l| h.query_by_role_and_label(Role::Tab, l).is_some())
++            .map(str::to_owned)
++            .collect()
++    };
++    let fronts = |h: &mut egui_kittest::Harness<'static, crate::WordApp>| super::tabs::arrange(h.state_mut(), false).0;
++    h.state_mut().run("view.commentsPane", serde_json::json!({"value": true})).unwrap();
++    h.run_steps(3);
++    assert!(tabs(&h).is_empty(), "one pane has no tabs");
++    h.state_mut().chrome.reviewing.open = true;
++    h.state_mut().run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
++    h.run_steps(3);
++    assert_eq!(tabs(&h), ["Comments", "Reviewing Pane"], "Navigation is on the other side");
++    assert_eq!(fronts(&mut h), [Pane::Navigation, Pane::Reviewing], "the newest is in front");
++    h.get_by_role_and_label(Role::Tab, "Comments").click();
++    h.run_steps(4);
++    assert_eq!(fronts(&mut h), [Pane::Navigation, Pane::Comments]);
++    assert!(h.query_by_role_and_label(Role::Button, "New Comment").is_some(), "the comments show");
++    h.state_mut().run("view.commentsPane", serde_json::json!({"value": false})).unwrap();
++    h.run_steps(3);
++    assert_eq!(fronts(&mut h), [Pane::Navigation, Pane::Reviewing]);
++    assert!(tabs(&h).is_empty());
++    h.state_mut().run("view.commentsPane", serde_json::json!({"value": true})).unwrap();
++    h.state_mut().ui.pane_tabs = false;
++    assert_eq!(fronts(&mut h).len(), 3, "side by side");
++}
++
++/// Right-clicking a heading in the Navigation pane offers what to do with its section, without
++/// going there.
++#[test]
++#[cfg(not(target_arch = "wasm32"))]
++fn right_clicking_a_heading_deletes_its_section() {
++    use egui::accesskit::Role;
++    use egui_kittest::kittest::Queryable as _;
++    let mut h = pane_harness(headings_app());
++    let caret = h.state().session.sel.clone();
++    let row = h.get_by_role_and_label(Role::TreeItem, "Kilns").rect().center();
++    for pressed in [true, false] {
++        h.event(egui::Event::PointerMoved(row));
++        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
++        h.run_steps(1);
++    }
++    h.run_steps(6);
++    for label in ["Promote", "Demote", "Select Heading and Content", "Save Section As…", "Export Section as PDF…", "Delete Section", "Collapse All"]
++    {
++        assert!(h.query_by_role_and_label(Role::MenuItem, label).is_some(), "{label} is offered");
++    }
++    assert_eq!(h.state().session.sel, caret, "the menu moves nothing");
++    let blocks = h.state().session.doc.body.len();
++    h.get_by_role_and_label(Role::MenuItem, "Delete Section").click();
++    h.run_steps(6);
++    assert!(h.state().session.doc.body.len() < blocks);
++    assert!(!h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Kilns"));
++}
++
++#[test]
++fn folded_headings_keep_their_place_when_a_section_goes() {
++    use super::nav::path_after_delete;
++    let at = |i: u32| wordcraft_doc::Path(vec![i]);
++    assert_eq!(path_after_delete(&at(1), 2, 3), Some(at(1)));
++    assert_eq!(path_after_delete(&at(3), 2, 3), None);
++    assert_eq!(path_after_delete(&at(7), 2, 3), Some(at(4)));
++}
+diff --git a/crates/ui-egui/src/prefs.rs b/crates/ui-egui/src/prefs.rs
+index ba7074a..7b65f15 100644
+--- a/crates/ui-egui/src/prefs.rs
++++ b/crates/ui-egui/src/prefs.rs
+@@ -49,6 +49,8 @@ pub struct Prefs {
+     pub date_time_language: String,
+     /// Saved preference for updating inserted date/time fields automatically (defaults to false).
+     pub date_time_update: bool,
++    /// The choices the last PDF was exported with (PDF Options), for the next one.
++    pub pdf_export: wordcraft_engine::io::PdfChoices,
+     /// Colours picked in the Colors dialog (More Colors…), most recent first (#606).
+     pub recent_colors: Vec<String>,
+     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
+@@ -99,6 +101,8 @@ pub struct Prefs {
+     pub show_discord: bool,
+     /// The Share button at the end of the ribbon's tabs.
+     pub show_share: bool,
++    /// Task panes on one side share it as tabs, instead of standing side by side.
++    pub pane_tabs: bool,
+     /// Whether a collapsed ribbon drops down when the pointer rests on a tab, and after how many milliseconds.
+     pub ribbon_hover: bool,
+     pub ribbon_hover_delay: u32,
+@@ -218,6 +222,7 @@ impl Default for Prefs {
+             date_time_format: String::new(),
+             date_time_language: String::new(),
+             date_time_update: false,
++            pdf_export: Default::default(),
+             recent_colors: Vec::new(),
+             font_picker: craft::font_manager::picker::FontPickerSettings::default(),
+             theme: theme::Appearance::default(),
+@@ -236,6 +241,7 @@ impl Default for Prefs {
+             nav_collapsed: Default::default(),
+             show_discord: true,
+             show_share: true,
++            pane_tabs: true,
+             ribbon_hover: false,
+             ribbon_hover_delay: 400,
+             author: None,
+diff --git a/crates/ui-egui/src/print_page.rs b/crates/ui-egui/src/print_page.rs
+index fce0cc7..98977bc 100644
+--- a/crates/ui-egui/src/print_page.rs
++++ b/crates/ui-egui/src/print_page.rs
+@@ -491,7 +491,11 @@ pub fn export_formats(app: &mut WordApp, ui: &mut Ui) {
+     // Each format is a button across the column, its name at the reading start, as production's 320 pt rows.
+     for &(label, ext) in EXPORT_FORMATS {
+         if clicked(&Button::new(tl!(label)).id_salt(ext).sizing(Sizing::FillWidth).align(HAlign::Start).show(ui)) {
+-            app.export_dialog(ext);
++            if ext == "pdf" {
++                app.export_pdf();
++            } else {
++                app.export_dialog(ext);
++            }
+         }
+     }
+     // Linux and the BSDs (#3535): WordCraft's own browser when the system dialog doesn't appear.
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 22224a4..52d3eb6 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -373,6 +373,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                                 .label(tl!(label).to_string())
+                                 .show(ui);
+                         }
++                        Divider::horizontal().show(ui);
++                        super::rich::title_last_word(ui, app);
+                     });
+                     for (icon, tip, id) in [("clear", "Clear All Formatting", "format.clear"), ("phonetic", "Phonetic Guide", "format.phonetic")] {
+                         IconButton::command(crate::icons::spec(icon), CommandRef::new(id))
+diff --git a/crates/ui-egui/src/ribbon/rich.rs b/crates/ui-egui/src/ribbon/rich.rs
+index 66579e4..4343cb1 100644
+--- a/crates/ui-egui/src/ribbon/rich.rs
++++ b/crates/ui-egui/src/ribbon/rich.rs
+@@ -217,6 +217,15 @@ fn row(ui: &mut Ui, label: &str, id: &str, params: Value) {
+     MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui);
+ }
+ 
++/// The setting of Proper Title Case, at the foot of both Change Case menus.
++pub(super) fn title_last_word(ui: &mut Ui, app: &WordApp) {
++    MenuItem::command(CommandRef::with_params("format.titleLastWord", json!({})))
++        .label(tl!("Always Capitalize the Last Word").to_string())
++        .tooltip(tl!("For Proper Title Case. Off, a word such as \"of\" or \"in\" stays in lower case at the end of a title too.").to_string())
++        .check(app.session.prefs.title_last_word)
++        .show(ui);
++}
++
+ fn line(ui: &mut Ui) {
+     Divider::horizontal().show(ui);
+ }
+@@ -242,6 +251,8 @@ fn menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, id: &str) {
+             ] {
+                 row(ui, label, id, json!({"mode": mode}));
+             }
++            line(ui);
++            title_last_word(ui, app);
+         }
+         "edit.paste" => {
+             crate::canvas::context_menu::paste_menu_item(app, ui);
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index 2724f20..425d3ce 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -3976,7 +3976,7 @@ fn web_save_keeps_the_opened_word_format() {
+     assert!(!wordcraft_engine::io::open_bytes(&name, &bytes).unwrap().passthrough.contains_key("word/vbaProject.bin"));
+ }
+ 
+-/// Task panes: two open panes on one edge sit side by side, the first outermost; a pane's ×
++/// Task panes, without tabs: two open panes on one edge sit side by side, the first outermost; a pane's ×
+ /// runs its command; the Styles pane's place and float rect survive a restart (#1756).
+ #[test]
+ fn task_panes_share_an_edge_close_and_keep_the_styles_place() {
+@@ -4000,6 +4000,7 @@ fn task_panes_share_an_edge_close_and_keep_the_styles_place() {
+         node.unwrap_or_else(|| panic!("no {label} beside the title bar")).click();
+     }
+     let mut a = app();
++    a.ui.pane_tabs = false;
+     a.run("view.stylesPane", json!({"value": true})).unwrap();
+     a.run("view.commentsPane", json!({"value": true})).unwrap();
+     let mut h = harness(a);
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 8bef23f..551186d 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -283,6 +283,8 @@ impl WordApp {
+             ruler: _,
+             show_discord: _,
+             show_share: _,
++            pdf_export: _,
++            pane_tabs: _,
+             ribbon_hover: _,
+             ribbon_hover_delay: _,
+             author: _,
